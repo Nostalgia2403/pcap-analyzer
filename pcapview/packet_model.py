@@ -1,0 +1,109 @@
+"""Table model for the packet list pane."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtGui import QBrush, QColor
+
+from .dissector import PacketRecord
+
+COLUMNS = ["No.", "Time", "Source", "Destination", "Protocol", "Length", "Info"]
+
+# Wireshark-ish light row tints; foreground forced to black so rows stay
+# readable under the macOS dark theme.
+_PROTO_COLORS = {
+    "HTTP": QColor("#e4ffc7"),
+    "DNS": QColor("#daeeff"),
+    "TCP": QColor("#e7e6ff"),
+    "UDP": QColor("#d9f4ff"),
+    "IPv6": QColor("#fff3d6"),
+    "ICMP": QColor("#fce0ff"),
+    "ARP": QColor("#faf0d7"),
+}
+_DEFAULT_BG = QColor("#ffffff")
+_FG = QColor("#000000")
+
+
+class PacketTableModel(QAbstractTableModel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._records: list[PacketRecord] = []
+        self._visible: list[PacketRecord] = []
+        self._predicate = None
+
+    # --- data loading / filtering -------------------------------------------
+    def set_records(self, records: list[PacketRecord]):
+        self.beginResetModel()
+        self._records = records
+        self._apply()
+        self.endResetModel()
+
+    def set_filter(self, predicate):
+        """predicate: callable(PacketRecord) -> bool, or None to show all."""
+        self.beginResetModel()
+        self._predicate = predicate
+        self._apply()
+        self.endResetModel()
+
+    def _apply(self):
+        if self._predicate is None:
+            self._visible = list(self._records)
+        else:
+            self._visible = [r for r in self._records if self._predicate(r)]
+
+    def record_at(self, row: int) -> PacketRecord | None:
+        if 0 <= row < len(self._visible):
+            return self._visible[row]
+        return None
+
+    @property
+    def all_records(self) -> list[PacketRecord]:
+        return self._records
+
+    @property
+    def total_count(self) -> int:
+        return len(self._records)
+
+    @property
+    def visible_count(self) -> int:
+        return len(self._visible)
+
+    # --- QAbstractTableModel ------------------------------------------------
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._visible)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(COLUMNS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return COLUMNS[section]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        rec = self._visible[index.row()]
+        if role == Qt.DisplayRole:
+            col = index.column()
+            if col == 0:
+                return rec.number
+            if col == 1:
+                return f"{rec.time:.6f}"
+            if col == 2:
+                return rec.src
+            if col == 3:
+                return rec.dst
+            if col == 4:
+                return rec.protocol
+            if col == 5:
+                return rec.length
+            if col == 6:
+                return rec.info
+        elif role == Qt.BackgroundRole:
+            return QBrush(_PROTO_COLORS.get(rec.protocol, _DEFAULT_BG))
+        elif role == Qt.ForegroundRole:
+            return QBrush(_FG)
+        elif role == Qt.TextAlignmentRole and index.column() in (0, 5):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        return None
