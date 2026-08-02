@@ -29,26 +29,31 @@ class PacketRecord:
     pkt: Packet = field(repr=False)
 
 
+def dissect_packet(pkt: Packet, number: int, base_time: float) -> PacketRecord:
+    """Dissect one packet into a PacketRecord.
+
+    Shared by file loading and live capture so both produce identical columns.
+    `base_time` is the capture's first-packet timestamp; times are relative to it.
+    """
+    return PacketRecord(
+        number=number,
+        time=float(pkt.time) - base_time,
+        src=_src(pkt),
+        dst=_dst(pkt),
+        protocol=top_protocol(pkt),
+        length=len(bytes(pkt)),
+        info=_info(pkt),
+        raw=bytes(pkt),
+        pkt=pkt,
+    )
+
+
 def load_pcap(path: str) -> list[PacketRecord]:
     """Read a .pcap/.pcapng file and dissect every packet into a PacketRecord."""
     packets = rdpcap(path)
-    records = []
     first_time = float(packets[0].time) if packets else 0.0
-    for i, pkt in enumerate(packets, start=1):
-        records.append(
-            PacketRecord(
-                number=i,
-                time=float(pkt.time) - first_time,
-                src=_src(pkt),
-                dst=_dst(pkt),
-                protocol=top_protocol(pkt),
-                length=len(bytes(pkt)),
-                info=_info(pkt),
-                raw=bytes(pkt),
-                pkt=pkt,
-            )
-        )
-    return records
+    return [dissect_packet(pkt, i, first_time)
+            for i, pkt in enumerate(packets, start=1)]
 
 
 def _src(pkt: Packet) -> str:

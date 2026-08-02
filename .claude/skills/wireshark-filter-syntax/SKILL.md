@@ -5,6 +5,11 @@ description: Reference for PcapView's display-filter grammar — protocol atoms,
 
 # PcapView display-filter syntax
 
+> **Not the same as the capture filter.** The capture-filter field in the
+> toolbar takes **BPF/libpcap** syntax (`tcp port 443`) and is applied by the
+> kernel while capturing. Everything below describes the **display** filter
+> (`tcp.port == 443`), applied after dissection to packets already held.
+
 Implemented in `pcapview/filters.py` (`compile_filter(text)` → predicate over
 `PacketRecord`, raises `FilterError` on bad input, returns `None` for blank).
 **Keep this document in sync with `FIELDS` and `PROTOCOLS` in that file.**

@@ -5,14 +5,24 @@ Run with:  .venv/bin/python tests/test_smoke.py
 No Qt required — exercises only the core (Qt-free) modules.
 """
 
+import logging
 import os
 import sys
+import threading
+import time
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(__file__), "..")))
 
 from scapy.layers.inet import TCP, UDP  # noqa: E402
 
-from pcapview.dissector import load_pcap, is_http  # noqa: E402
+from tests.fakes import FakeBpfSocket  # noqa: E402
+from pcapview.capture import (  # noqa: E402
+    CaptureError,
+    CaptureSession,
+    list_interfaces,
+    wrap_socket_error,
+)
+from pcapview.dissector import dissect_packet, load_pcap, is_http  # noqa: E402
 from pcapview.filters import FilterError, compile_filter  # noqa: E402
 from pcapview.stream import CLIENT, SERVER, reassemble_stream  # noqa: E402
 
@@ -29,6 +39,18 @@ def check(name, condition, detail=""):
     else:
         print(f"  FAIL {name} {detail}")
         failures.append(name)
+
+
+def wait_until(predicate, timeout=3.0, interval=0.02):
+    """Poll until predicate() is true; returns its final value."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
 
 
 def main():
@@ -114,6 +136,128 @@ def main():
           and b"Hello from pcapview sample" in server_data)
     check("body appears exactly once",
           server_data.count(b"Hello from pcapview sample") == 1)
+
+    print("== live capture (headless, fake socket) ==")
+
+    interfaces = list_interfaces()
+    names = [name for name, _desc in interfaces]
+    check("interfaces enumerated", len(names) > 0, f"(got {names[:6]})")
+    check("loopback listed", "lo0" in names, f"(got {names})")
+    real_nics = [n for n in names if n.startswith("en")]
+    if real_nics:
+        check("real NICs sorted first", names[0].startswith("en"), f"(got {names[0]})")
+        check("descriptions present",
+              all(isinstance(d, str) and d for _n, d in interfaces))
+
+    sample_packets = [r.pkt for r in records[:10]]
+
+    session = CaptureSession("fake0",
+                             socket_factory=lambda **kw: FakeBpfSocket(sample_packets))
+    session.start()
+    wait_until(lambda: session.pending_count >= len(sample_packets))
+    drained = session.drain()
+    check("capture drains queued packets", len(drained) == len(sample_packets),
+          f"(got {len(drained)})")
+    check("packets arrive in capture order",
+          [bytes(p) for p in drained] == [bytes(p) for p in sample_packets])
+    check("packet_count tracks drained", session.packet_count == len(sample_packets),
+          f"(got {session.packet_count})")
+    check("second drain returns nothing new", session.drain() == [])
+    check("alive while running", session.is_alive())
+    check("no spurious death", not session.died_unexpectedly())
+    session.stop()
+    check("stopped session is not alive", not session.is_alive())
+    session.stop()  # must not raise
+    check("stop is idempotent", True)
+    check("clean stop is not an unexpected death", not session.died_unexpectedly())
+
+    # Dissection of live packets goes through the same code path as file loads.
+    live = [dissect_packet(p, i, float(drained[0].time))
+            for i, p in enumerate(drained, start=1)]
+    check("live dissection matches file dissection",
+          [(r.protocol, r.info) for r in live] == [(r.protocol, r.info) for r in records[:10]])
+    check("live timestamps are relative", live[0].time == 0.0, f"(got {live[0].time})")
+
+    # Queue plumbing must tolerate the sniffer thread appending during a drain.
+    concurrent = CaptureSession("fake0", socket_factory=lambda **kw: FakeBpfSocket([]))
+    stop_flag = threading.Event()
+
+    def producer():
+        while not stop_flag.is_set():
+            concurrent._enqueue(sample_packets[0])
+
+    thread = threading.Thread(target=producer, daemon=True)
+    thread.start()
+    total = 0
+    for _ in range(50):
+        total += len(concurrent.drain())
+    stop_flag.set()
+    thread.join(timeout=2)
+    total += len(concurrent.drain())
+    check("concurrent enqueue/drain is safe", total > 0, f"(drained {total})")
+
+    print("== capture error handling ==")
+
+    def raising_factory(message):
+        def factory(**kwargs):
+            raise OSError(message)
+        return factory
+
+    perm_msg = "Permission denied: could not open /dev/bpf0. Make sure to be running Scapy as root ! (sudo)"
+    try:
+        CaptureSession("en0", socket_factory=raising_factory(perm_msg)).start()
+        check("permission error raises CaptureError", False)
+    except CaptureError as exc:
+        check("permission error raises CaptureError", True)
+        check("permission_denied flag set", exc.permission_denied)
+
+    try:
+        CaptureSession("en0", bpf_filter="tcp porttt 80",
+                       socket_factory=raising_factory(
+                           "Failed to compile filter expression tcp porttt 80")).start()
+        check("bad BPF filter raises CaptureError", False)
+    except CaptureError as exc:
+        check("bad BPF filter raises CaptureError", True)
+        check("bad filter is not flagged as permission problem",
+              not exc.permission_denied)
+
+    check("wrap_socket_error detects permission text",
+          wrap_socket_error(OSError(perm_msg)).permission_denied)
+    check("wrap_socket_error leaves other errors unflagged",
+          not wrap_socket_error(OSError("no such device en99")).permission_denied)
+
+    dying = CaptureSession(
+        "fake0",
+        socket_factory=lambda **kw: FakeBpfSocket(sample_packets, fail_after=3),
+    )
+    dying.start()
+    check("mid-capture death detected", wait_until(dying.died_unexpectedly),
+          f"(alive={dying.is_alive()})")
+    survived = dying.drain()
+    check("packets before the failure survive", len(survived) == 3,
+          f"(got {len(survived)})")
+    check("death reason surfaced", dying.error is not None
+          and "went away" in str(dying.error), f"(got {dying.error})")
+    dying.stop()
+
+    # Only warnings from the sniffer thread describe the capture; a warning
+    # logged elsewhere (e.g. dissection on the GUI thread) must not be
+    # reported as the reason the capture died.
+    noisy = CaptureSession("fake0", socket_factory=lambda **kw: FakeBpfSocket([]))
+    noisy.start()
+    logging.getLogger("scapy.runtime").warning("unrelated warning from another thread")
+    check("unrelated warnings are not treated as capture errors",
+          noisy.error is None, f"(got {noisy.error})")
+    noisy.stop()
+
+    reused = CaptureSession("fake0", socket_factory=lambda **kw: FakeBpfSocket([]))
+    reused.start()
+    reused.stop()
+    try:
+        reused.start()
+        check("stopped session cannot be restarted", False)
+    except CaptureError:
+        check("stopped session cannot be restarted", True)
 
     print()
     if failures:

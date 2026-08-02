@@ -38,6 +38,33 @@ class PacketTableModel(QAbstractTableModel):
         self._apply()
         self.endResetModel()
 
+    def append_records(self, records: list[PacketRecord]):
+        """Append newly captured packets without resetting the view.
+
+        Only rows that pass the current display filter become visible, so the
+        filter bar behaves the same during live capture as on a loaded file.
+        """
+        if not records:
+            return
+        self._records.extend(records)
+        if self._predicate is None:
+            visible = list(records)
+        else:
+            visible = [r for r in records if self._predicate(r)]
+        if not visible:
+            return
+        start = len(self._visible)
+        self.beginInsertRows(QModelIndex(), start, start + len(visible) - 1)
+        self._visible.extend(visible)
+        self.endInsertRows()
+
+    def snapshot_packets(self) -> list:
+        """A frozen copy of the underlying scapy packets, for saving to disk.
+
+        Copied eagerly so a concurrent append can't mutate the list mid-write.
+        """
+        return [r.pkt for r in list(self._records)]
+
     def set_filter(self, predicate):
         """predicate: callable(PacketRecord) -> bool, or None to show all."""
         self.beginResetModel()

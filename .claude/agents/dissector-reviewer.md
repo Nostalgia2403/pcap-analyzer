@@ -1,6 +1,6 @@
 ---
 name: dissector-reviewer
-description: Reviews changes to PcapView's dissector, filter, or stream-reassembly code before they are considered complete. Use proactively after modifying pcapview/dissector.py, pcapview/filters.py, or pcapview/stream.py.
+description: Reviews changes to PcapView's dissector, filter, stream-reassembly, or live-capture code before they are considered complete. Use proactively after modifying pcapview/dissector.py, pcapview/filters.py, pcapview/stream.py, or pcapview/capture.py.
 tools: Read, Grep, Glob, Bash
 ---
 
@@ -22,8 +22,23 @@ named files) and check:
 - Stream reassembly: retransmission dedup by (direction, seq); padding and
   empty payloads skipped; canonical stream key order-independent.
 
+**Live capture (`pcapview/capture.py` and its GUI wiring)**
+- Threading: the sniffer thread only appends to the deque — no Qt access, no
+  signal emission, no shared mutable state beyond the queue. The GUI drains on
+  a timer in the GUI thread.
+- Errors: socket-open failures raised synchronously by `start()` in the
+  caller's thread; post-startup death detected via `died_unexpectedly()`
+  polling, NOT by relying on `AsyncSniffer.exception` (scapy swallows some
+  socket errors — it logs, closes the socket and ends the loop cleanly).
+- Permission handling: `permission_denied` correctly distinguished from BPF
+  syntax errors; the app explains, never auto-fixes, never runs sudo.
+- `stop()` idempotent and safe on an already-dead session; sockets and the
+  scapy log handler always released.
+- Saving snapshots the record list before writing.
+
 **Project invariants**
-- No PySide6/Qt imports in `dissector.py`, `filters.py`, or `stream.py`.
+- No PySide6/Qt imports in `dissector.py`, `filters.py`, `stream.py`, or
+  `capture.py`.
 - Info strings follow Wireshark conventions (compare wording with real
   Wireshark output for the protocol).
 - `tests/test_smoke.py` updated to cover the change; hard-coded counts

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import traceback
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
+    QFrame,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QMainWindow,
     QMenu,
@@ -25,13 +29,31 @@ from PySide6.QtWidgets import (
 )
 
 from scapy.layers.inet import TCP
+from scapy.utils import wrpcap
 
+from .capture import (
+    CaptureError,
+    CaptureSession,
+    have_capture_permission,
+    list_interfaces,
+)
 from .detail_tree import DetailTree
-from .dissector import load_pcap
+from .dissector import PacketRecord, dissect_packet, load_pcap
 from .filters import FilterError, compile_filter
 from .follow_stream import FollowStreamDialog
 from .hex_view import HexView
 from .packet_model import PacketTableModel
+
+DRAIN_INTERVAL_MS = 100
+
+PERMISSION_HELP = (
+    "PcapView cannot open the capture device.\n\n"
+    "Live capture on macOS needs read/write access to /dev/bpf*, which is "
+    "restricted to root by default. The standard fix is ChmodBPF — a one-time "
+    "setup that grants your user account access.\n\n"
+    "See docs/capture-setup.md in the project for the exact steps.\n\n"
+    "PcapView will not change system permissions itself — you run that setup."
+)
 
 
 class MainWindow(QMainWindow):
@@ -43,10 +65,54 @@ class MainWindow(QMainWindow):
 
         self.model = PacketTableModel(self)
 
+        # live capture state
+        self.session: CaptureSession | None = None
+        self._capture_base_time: float | None = None
+        self._live_number = 0
+        self.capture_timer = QTimer(self)
+        self.capture_timer.setInterval(DRAIN_INTERVAL_MS)
+        self.capture_timer.timeout.connect(self._drain_capture)
+
+        # --- capture bar (BPF capture filter — applied while capturing) -----
+        self.iface_combo = QComboBox()
+        for name, description in list_interfaces():
+            self.iface_combo.addItem(description, name)
+        self.iface_combo.setToolTip("Network interface to capture from")
+
+        self.capture_filter_edit = QLineEdit()
+        self.capture_filter_edit.setPlaceholderText(
+            "Capture filter (BPF), e.g.  tcp port 443  ·  udp port 53  ·  host 10.0.0.1"
+        )
+        self.capture_filter_edit.setToolTip(
+            "BPF / libpcap syntax. Applied by the kernel at capture time — "
+            "packets that don't match are never captured.\n"
+            "This is a different language from the display filter below."
+        )
+        self.capture_button = QPushButton("Start Capture")
+        self.capture_button.clicked.connect(self._toggle_capture)
+
+        capture_row = QWidget()
+        capture_layout = QHBoxLayout(capture_row)
+        capture_layout.setContentsMargins(6, 6, 6, 2)
+        capture_layout.addWidget(QLabel("Interface:"))
+        capture_layout.addWidget(self.iface_combo, 1)
+        capture_layout.addWidget(QLabel("Capture filter (BPF):"))
+        capture_layout.addWidget(self.capture_filter_edit, 2)
+        capture_layout.addWidget(self.capture_button)
+
+        separator = QFrame()
+        separator.setFrameShape(QFrame.HLine)
+        separator.setFrameShadow(QFrame.Sunken)
+
         # --- filter bar -----------------------------------------------------
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText(
             "Display filter, e.g.  tcp.port == 443  ·  ip.addr == 10.0.0.1  ·  dns || http"
+        )
+        self.filter_edit.setToolTip(
+            "PcapView display-filter syntax. Applied after capture — hides "
+            "packets from the list without discarding them.\n"
+            "This is a different language from the BPF capture filter above."
         )
         self.filter_edit.textChanged.connect(self._validate_filter)
         self.filter_edit.returnPressed.connect(self.apply_filter)
@@ -57,8 +123,9 @@ class MainWindow(QMainWindow):
 
         filter_row = QWidget()
         row_layout = QHBoxLayout(filter_row)
-        row_layout.setContentsMargins(6, 6, 6, 2)
-        row_layout.addWidget(self.filter_edit)
+        row_layout.setContentsMargins(6, 2, 6, 4)
+        row_layout.addWidget(QLabel("Display filter:"))
+        row_layout.addWidget(self.filter_edit, 1)
         row_layout.addWidget(apply_btn)
         row_layout.addWidget(clear_btn)
 
@@ -97,6 +164,8 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        layout.addWidget(capture_row)
+        layout.addWidget(separator)
         layout.addWidget(filter_row)
         layout.addWidget(splitter)
         self.setCentralWidget(central)
@@ -105,13 +174,185 @@ class MainWindow(QMainWindow):
         open_action = QAction("&Open…", self)
         open_action.setShortcut(QKeySequence.Open)
         open_action.triggered.connect(self._open_dialog)
+        self.save_action = QAction("&Save Capture As…", self)
+        self.save_action.setShortcut(QKeySequence.SaveAs)
+        self.save_action.triggered.connect(self._save_dialog)
+        self.save_action.setEnabled(False)
         file_menu = self.menuBar().addMenu("&File")
         file_menu.addAction(open_action)
+        file_menu.addAction(self.save_action)
 
-        self.statusBar().showMessage("Open a .pcap/.pcapng file to begin (⌘O)")
+        if have_capture_permission():
+            self.statusBar().showMessage("Open a .pcap/.pcapng file (⌘O) or start a live capture")
+        else:
+            self.statusBar().showMessage(
+                "Open a .pcap/.pcapng file (⌘O). Live capture needs BPF access — "
+                "see docs/capture-setup.md"
+            )
+
+    # --- live capture -------------------------------------------------------
+    def _toggle_capture(self):
+        if self.session is not None:
+            self.stop_capture()
+        else:
+            self.start_capture()
+
+    def start_capture(self, socket_factory=None):
+        """Begin capturing. socket_factory is injected by the self-test."""
+        if self.session is not None:
+            return
+        if self.model.total_count and socket_factory is None:
+            answer = QMessageBox.question(
+                self, "PcapView",
+                "Starting a capture replaces the packets currently loaded. Continue?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+
+        iface = self.iface_combo.currentData() or self.iface_combo.currentText()
+        session = CaptureSession(
+            iface, self.capture_filter_edit.text(), socket_factory=socket_factory
+        )
+        try:
+            session.start()
+        except CaptureError as exc:
+            if exc.permission_denied:
+                QMessageBox.warning(self, "Capture permission required",
+                                    f"{PERMISSION_HELP}\n\nDetail: {exc}")
+            else:
+                QMessageBox.warning(
+                    self, "Could not start capture",
+                    f"Capture on {iface} failed to start.\n\n{exc}\n\n"
+                    "If you set a capture filter, check it uses BPF syntax "
+                    "(e.g. 'tcp port 443').",
+                )
+            return
+
+        self.session = session
+        self._capture_base_time = None
+        self._live_number = 0
+        self.model.set_records([])
+        self.detail.show_packet(None)
+        self.hexview.show_bytes(None)
+        self._current_path = None
+        self.setWindowTitle(f"PcapView — capturing on {iface}")
+        self.capture_button.setText("Stop Capture")
+        self.iface_combo.setEnabled(False)
+        self.capture_filter_edit.setEnabled(False)
+        self._update_status()
+        self.capture_timer.start()
+
+    def _ingest(self, packets):
+        """Dissect drained packets and append them to the list."""
+        if not packets:
+            return
+        if self._capture_base_time is None:
+            self._capture_base_time = float(packets[0].time)
+        records = []
+        for pkt in packets:
+            self._live_number += 1
+            records.append(self._dissect_live(pkt))
+        self.model.append_records(records)
+        self._update_status()
+
+    def _dissect_live(self, pkt):
+        """Dissect one captured packet, keeping it even if dissection fails.
+
+        A packet we cannot dissect still belongs in the list and in anything
+        the user saves, so it gets a placeholder row rather than being dropped.
+        """
+        try:
+            return dissect_packet(pkt, self._live_number, self._capture_base_time)
+        except Exception:
+            try:
+                raw = bytes(pkt)
+            except Exception:
+                raw = b""
+            try:
+                relative_time = float(pkt.time) - self._capture_base_time
+            except Exception:
+                relative_time = 0.0
+            return PacketRecord(
+                number=self._live_number, time=relative_time, src="", dst="",
+                protocol="?", length=len(raw), info="[dissection failed]",
+                raw=raw, pkt=pkt,
+            )
+
+    def _drain_capture(self):
+        session = self.session
+        if session is None:
+            return
+
+        self._ingest(session.drain())
+
+        # A capture can die after startup (interface down, socket closed by the
+        # OS). Surface it instead of silently showing a frozen packet list.
+        if session.died_unexpectedly():
+            # The sniffer thread is gone, so nothing more can arrive and this
+            # last drain is race-free — it keeps packets that landed between
+            # the drain above and the thread dying.
+            self._ingest(session.drain())
+            error = session.error
+            self.stop_capture(unexpected=True)
+            detail = f"\n\n{error}" if error else ""
+            QMessageBox.warning(
+                self, "Capture stopped",
+                "The capture ended unexpectedly. Packets captured so far are "
+                f"still listed.{detail}",
+            )
+
+    def stop_capture(self, unexpected: bool = False):
+        if self.session is None:
+            return
+        self.capture_timer.stop()
+        session = self.session
+        if not unexpected:
+            # Take anything queued between the last tick and the stop click.
+            self._ingest(session.drain())
+        session.stop()
+        self.session = None
+        self.capture_button.setText("Start Capture")
+        self.iface_combo.setEnabled(True)
+        self.capture_filter_edit.setEnabled(True)
+        self.setWindowTitle("PcapView — captured packets (unsaved)")
+        self._update_status()
+
+    # --- saving -------------------------------------------------------------
+    def _save_dialog(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save capture as", os.path.join(os.path.expanduser("~"), "capture.pcap"),
+            "Capture files (*.pcap);;All files (*)",
+        )
+        if path:
+            self.save_capture(path)
+
+    def save_capture(self, path: str) -> bool:
+        # Snapshot before writing so a drain tick appending mid-write cannot
+        # mutate the list being serialized.
+        packets = self.model.snapshot_packets()
+        if not packets:
+            self.statusBar().showMessage("Nothing to save")
+            return False
+        try:
+            wrpcap(path, packets)
+        except Exception as exc:
+            QMessageBox.critical(self, "PcapView", f"Could not save {path}:\n{exc}")
+            return False
+        self.statusBar().showMessage(f"Saved {len(packets)} packets to {path}")
+        return True
 
     # --- file loading -------------------------------------------------------
     def _open_dialog(self):
+        if self.session is not None:
+            answer = QMessageBox.question(
+                self, "PcapView",
+                "A capture is running. Stop it and open a file?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+            self.stop_capture()
         path, _ = QFileDialog.getOpenFileName(
             self, "Open capture file", os.path.expanduser("~"),
             "Capture files (*.pcap *.pcapng *.cap);;All files (*)",
@@ -175,6 +416,17 @@ class MainWindow(QMainWindow):
     def _update_status(self):
         total = self.model.total_count
         shown = self.model.visible_count
+        self.save_action.setEnabled(total > 0)
+
+        if self.session is not None:
+            counts = f"{total} packets"
+            if shown != total:
+                counts = f"{shown} of {total} packets displayed"
+            self.statusBar().showMessage(
+                f"Capturing on {self.session.iface} — {counts}"
+            )
+            return
+
         if total == 0:
             self.statusBar().showMessage("No packets loaded")
         elif shown == total:
@@ -211,9 +463,28 @@ class MainWindow(QMainWindow):
         dialog.show()
         return dialog
 
+    def closeEvent(self, event):
+        self.capture_timer.stop()
+        if self.session is not None:
+            self.session.stop()
+            self.session = None
+        super().closeEvent(event)
+
     # --- scripted end-to-end check (python main.py --self-test <pcap>) ------
     def run_self_test(self, path: str):
-        def step():
+        """Drive the real widget stack end to end, then exit 0 (pass) or 1.
+
+        Phase 1 covers file loading, filters, panes and follow-stream; phase 2
+        replays the sample through the live-capture pipeline using a fake BPF
+        socket, so the capture path is exercised without any privileges.
+        """
+        state = {}
+
+        def fail():
+            traceback.print_exc()
+            QApplication.exit(1)
+
+        def phase_file():
             try:
                 self.open_file(path)
                 assert self.model.total_count > 0, "no packets loaded"
@@ -238,11 +509,72 @@ class MainWindow(QMainWindow):
                 dialog.close()
 
                 self.clear_filter()
-                print(f"SELF-TEST PASS ({self.model.total_count} packets, "
-                      f"{dns_count} DNS displayed under 'dns' filter)")
+                state["file_packets"] = self.model.total_count
+                state["dns_count"] = dns_count
+                phase_capture_start()
+            except Exception:
+                fail()
+
+        def phase_capture_start():
+            try:
+                from tests.fakes import FakeBpfSocket
+
+                packets = self.model.snapshot_packets()
+                state["sample"] = packets
+                self.capture_filter_edit.setText("")
+                self.start_capture(
+                    socket_factory=lambda **kwargs: FakeBpfSocket(packets)
+                )
+                assert self.session is not None, "capture did not start"
+                assert self.model.total_count == 0, "packet list not cleared on start"
+                assert not self.iface_combo.isEnabled(), "interface still editable"
+                QTimer.singleShot(800, phase_capture_check)
+            except Exception:
+                fail()
+
+        def phase_capture_check():
+            try:
+                expected = len(state["sample"])
+                captured = self.model.total_count
+                assert captured == expected, (
+                    f"captured {captured} packets, expected {expected}"
+                )
+                status = self.statusBar().currentMessage()
+                assert "Capturing on" in status, f"live counter missing: {status!r}"
+                assert str(captured) in status, f"live count missing: {status!r}"
+
+                first = self.model.record_at(0)
+                assert first is not None and first.protocol == "DNS", (
+                    "live packets not dissected like file packets"
+                )
+
+                # Display filter must work on live packets, mid-capture.
+                self.filter_edit.setText("dns")
+                self.apply_filter()
+                assert self.model.visible_count == state["dns_count"], (
+                    f"display filter on live capture: {self.model.visible_count} "
+                    f"vs {state['dns_count']}"
+                )
+                self.clear_filter()
+
+                self.stop_capture()
+                assert self.session is None, "capture did not stop"
+                assert self.iface_combo.isEnabled(), "controls not re-enabled"
+                assert self.model.total_count == expected, "packets lost on stop"
+
+                out = os.path.join(tempfile.gettempdir(), "pcapview_selftest.pcap")
+                assert self.save_capture(out), "save reported failure"
+                reloaded = load_pcap(out)
+                assert len(reloaded) == expected, (
+                    f"saved capture round-trip: {len(reloaded)} vs {expected}"
+                )
+                os.unlink(out)
+
+                print(f"SELF-TEST PASS (file: {state['file_packets']} packets, "
+                      f"{state['dns_count']} DNS; live capture: {captured} packets "
+                      f"streamed, filtered, stopped and saved)")
                 QApplication.exit(0)
             except Exception:
-                traceback.print_exc()
-                QApplication.exit(1)
+                fail()
 
-        QTimer.singleShot(300, step)
+        QTimer.singleShot(300, phase_file)
