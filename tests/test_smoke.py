@@ -441,6 +441,43 @@ def main():
     except CaptureError:
         check("stopped session cannot be restarted", True)
 
+    print("== bundled resources ==")
+
+    from pcapview.resources import resource_path
+
+    # From a checkout, paths resolve against the repo root.
+    check("resource_path finds the capture setup doc",
+          os.path.isfile(resource_path("docs", "capture-setup.md")),
+          f"(got {resource_path('docs', 'capture-setup.md')})")
+    check("resource_path finds the sample capture",
+          os.path.isfile(resource_path("samples", "sample.pcap")))
+
+    # Frozen, PyInstaller sets sys._MEIPASS and everything must rebase onto it.
+    sys._MEIPASS = "/tmp/pcapview-meipass-probe"
+    try:
+        frozen = resource_path("docs", "capture-setup.md")
+    finally:
+        del sys._MEIPASS
+    check("resource_path honours sys._MEIPASS when frozen",
+          frozen == "/tmp/pcapview-meipass-probe/docs/capture-setup.md",
+          f"(got {frozen})")
+    check("resource_path reverts to the source tree when not frozen",
+          resource_path("docs") != "/tmp/pcapview-meipass-probe/docs")
+
+    # The Qt-free core must stay importable without PySide6 — the headless
+    # tests depend on it, and pulling Qt into resources.py would only show up
+    # much later as a bundle regression.
+    probe = subprocess.run(
+        [sys.executable, "-c",
+         "import sys;import pcapview.resources,pcapview.dissector,"
+         "pcapview.filters,pcapview.stream,pcapview.capture;"
+         "print('PySide6' in sys.modules)"],
+        capture_output=True, text=True,
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    check("core modules import without pulling in PySide6",
+          probe.returncode == 0 and probe.stdout.strip() == "False",
+          f"(got {probe.stdout.strip() or probe.stderr[-200:]!r})")
+
     print()
     if failures:
         print(f"FAILED: {len(failures)} check(s): {failures}")

@@ -35,12 +35,40 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
   (exits 0 on pass).
 - Headless tests: `.venv/bin/python tests/test_smoke.py`
 - Regenerate the sample capture: `.venv/bin/python scripts/make_sample_pcap.py`
+- Build the .app: `.venv/bin/python scripts/build_app.py` (needs
+  `requirements-dev.txt`). Regenerate the icon: `scripts/make_icon.py`.
+
+## Packaging (PcapView.app)
+
+- PyInstaller onedir bundle, arm64-thin, ad-hoc signed, driven by
+  `PcapView.spec` + `scripts/build_app.py`. Packaging is **additive** — never
+  refactor the entry point in a way that breaks `python main.py` or
+  `--self-test`.
+- **Bundled data** (`tests/fakes.py`, `samples/sample.pcap`,
+  `docs/capture-setup.md`) is resolved through `pcapview/resources.py`, which
+  is Qt-free and works frozen or from a checkout. Never hardcode a repo-relative
+  path in `pcapview/` — it will not exist for a `.app` user.
+- **scapy needs `collect_submodules`.** `scapy/layers/all.py` `importlib`s ~52
+  layers and `scapy/data.py` imports `scapy.libs.{manuf,ethertypes,
+  bluetoothids}` from inside function bodies. Static analysis sees none of it.
+- **Pruning a Qt framework means pruning its top-level symlink too.**
+  PyInstaller collects a `SYMLINK` TOC entry (dest `QtSvg`) alongside
+  `PySide6/Qt/lib/QtSvg.framework`; drop one without the other and the bundle
+  gets a dangling symlink, which makes `codesign --verify` fail for the whole
+  app with a misleading "No such file or directory". Prune in the spec, before
+  `COLLECT` — editing the built `.app` invalidates the signature and arm64 then
+  SIGKILLs it.
+- **No `CFBundleDocumentTypes`** until a `QFileOpenEvent` handler exists;
+  declaring the type first makes double-clicking a `.pcap` open an empty window
+  and can steal the default handler from Wireshark.
+- The bundle changes nothing about capture permissions — `/dev/bpf*` is plain
+  POSIX, identical under Finder and the shell. Still ChmodBPF, still user-run.
 
 ## Architecture rules
 
-- `pcapview/dissector.py`, `pcapview/filters.py`, `pcapview/stream.py` and
-  `pcapview/capture.py` are the Qt-free core — never import PySide6 there;
-  headless tests depend on it.
+- `pcapview/dissector.py`, `pcapview/filters.py`, `pcapview/stream.py`,
+  `pcapview/capture.py` and `pcapview/resources.py` are the Qt-free core —
+  never import PySide6 there; headless tests depend on it.
 - The filter grammar is documented in the `wireshark-filter-syntax` skill; keep
   that skill in sync with `filters.py` changes.
 - **Capture threading contract**: the sniffer thread only appends to the

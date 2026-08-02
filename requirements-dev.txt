@@ -1,0 +1,16 @@
+# Build-time dependencies (packaging the .app). Not needed to run PcapView.
+#
+#   .venv/bin/python -m pip install -r requirements-dev.txt
+#   .venv/bin/python scripts/build_app.py
+#
+# Runtime deps stay in requirements.txt.
+pyinstaller>=6.11
+
+# Resolved set the .app was last built and verified against (PyInstaller pulls
+# the rest in transitively). Uncomment to reproduce that exact build:
+#   altgraph==0.17.5
+#   macholib==1.16.4
+#   packaging==26.2
+#   pyinstaller==6.21.0
+#   pyinstaller-hooks-contrib==2026.6
+#   setuptools==83.0.0

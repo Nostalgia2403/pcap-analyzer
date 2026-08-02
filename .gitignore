@@ -2,3 +2,8 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# PyInstaller output. assets/PcapView.icns is generated too, but committed so
+# a normal build does not need scripts/make_icon.py.
+build/
+dist/

@@ -6,8 +6,8 @@ import os
 import tempfile
 import traceback
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QFont, QKeySequence
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -43,17 +43,39 @@ from .filters import FilterError, compile_filter
 from .follow_stream import FollowStreamDialog
 from .hex_view import HexView
 from .packet_model import PacketTableModel
+from .resources import resource_path
 
 DRAIN_INTERVAL_MS = 100
+
+CAPTURE_SETUP_DOC = ("docs", "capture-setup.md")
 
 PERMISSION_HELP = (
     "PcapView cannot open the capture device.\n\n"
     "Live capture on macOS needs read/write access to /dev/bpf*, which is "
     "restricted to root by default. The standard fix is ChmodBPF — a one-time "
     "setup that grants your user account access.\n\n"
-    "See docs/capture-setup.md in the project for the exact steps.\n\n"
+    "The capture setup guide has the exact steps — open it with the button "
+    "below.\n\n"
     "PcapView will not change system permissions itself — you run that setup."
 )
+
+
+def open_capture_setup_doc() -> str | None:
+    """Open the ChmodBPF setup guide in the user's default viewer.
+
+    Works from a source checkout and from inside the .app, since resource_path
+    resolves both. Returns None on success, or a message explaining what went
+    wrong — the two failures need different wording, because "missing from the
+    build" and "nothing registered to open .md" send the user to different
+    places, and inside a .app they cannot guess where the file lives.
+    """
+    path = resource_path(*CAPTURE_SETUP_DOC)
+    if not os.path.exists(path):
+        return f"The setup guide is missing from this build.\n\nExpected at:\n{path}"
+    if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+        return ("No application is registered to open Markdown files.\n\n"
+                f"You can read the guide directly at:\n{path}")
+    return None
 
 
 class MainWindow(QMainWindow):
@@ -187,7 +209,28 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage(
                 "Open a .pcap/.pcapng file (⌘O). Live capture needs BPF access — "
-                "see docs/capture-setup.md"
+                "press Start for setup instructions"
+            )
+
+    def _show_permission_help(self, exc):
+        """Explain the missing BPF access and offer to open the setup guide."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Capture permission required")
+        box.setText(f"{PERMISSION_HELP}\n\nDetail: {exc}")
+        guide_button = box.addButton("Open setup guide", QMessageBox.HelpRole)
+        box.addButton(QMessageBox.Close)
+        box.setDefaultButton(guide_button)
+        box.exec()
+        if box.clickedButton() is not guide_button:
+            return
+        problem = open_capture_setup_doc()
+        if problem:
+            QMessageBox.warning(
+                self, "Could not open the setup guide",
+                f"{problem}\n\nIn short: the fix is Wireshark's ChmodBPF — "
+                "install it, or add your user to the access_bpf group so "
+                "/dev/bpf* is readable.",
             )
 
     # --- live capture -------------------------------------------------------
@@ -218,8 +261,7 @@ class MainWindow(QMainWindow):
             session.start()
         except CaptureError as exc:
             if exc.permission_denied:
-                QMessageBox.warning(self, "Capture permission required",
-                                    f"{PERMISSION_HELP}\n\nDetail: {exc}")
+                self._show_permission_help(exc)
             else:
                 QMessageBox.warning(
                     self, "Could not start capture",
@@ -508,9 +550,35 @@ class MainWindow(QMainWindow):
                 assert dialog.chunk_count >= 2, "stream has too few payload chunks"
                 dialog.close()
 
+                # TLS is the most import-fragile subsystem (scapy ships the TLS
+                # layer opt-in), so the bundled app must prove SNI still parses,
+                # not just that the window opens. Note the filter grammar has no
+                # quoted string literals — bare words only.
+                self.filter_edit.setText("tls")
+                self.apply_filter()
+                tls_count = self.model.visible_count
+                assert tls_count > 0, "no TLS packets after filter"
+
+                self.filter_edit.setText("tls.sni == example.com")
+                self.apply_filter()
+                assert self.model.visible_count == 1, (
+                    f"tls.sni matched {self.model.visible_count} packets, expected 1"
+                )
+                rec = self._selected_record()
+                assert rec is not None, "TLS row not selected"
+                assert rec.protocol.startswith("TLSv1"), (
+                    f"TLS row protocol is {rec.protocol!r}"
+                )
+                assert "SNI=example.com" in rec.info, (
+                    f"SNI missing from Info: {rec.info!r}"
+                )
+                assert self.detail.topLevelItemCount() > 1, "TLS detail tree empty"
+                state["tls_info"] = rec.info
+
                 self.clear_filter()
                 state["file_packets"] = self.model.total_count
                 state["dns_count"] = dns_count
+                state["tls_count"] = tls_count
                 phase_capture_start()
             except Exception:
                 fail()
@@ -571,7 +639,8 @@ class MainWindow(QMainWindow):
                 os.unlink(out)
 
                 print(f"SELF-TEST PASS (file: {state['file_packets']} packets, "
-                      f"{state['dns_count']} DNS; live capture: {captured} packets "
+                      f"{state['dns_count']} DNS, {state['tls_count']} TLS "
+                      f"[{state['tls_info']}]; live capture: {captured} packets "
                       f"streamed, filtered, stopped and saved)")
                 QApplication.exit(0)
             except Exception:

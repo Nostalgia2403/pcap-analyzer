@@ -34,6 +34,60 @@ python3.12 -m venv .venv
 
 Or open any capture via **File ▸ Open…** (⌘O).
 
+## Build the .app
+
+Packages PcapView into a double-clickable `PcapView.app` you can drop in
+`/Applications`. Packaging is additive — `main.py` keeps working unchanged.
+
+```sh
+.venv/bin/python -m pip install -r requirements-dev.txt   # PyInstaller
+.venv/bin/python scripts/build_app.py                     # -> dist/PcapView.app
+cp -R dist/PcapView.app /Applications/
+```
+
+The build script cleans `build/` and `dist/`, runs `PcapView.spec`, and then
+verifies the result: no unresolved imports, the cocoa platform plugin and
+bundled resources present, no dangling symlinks, a valid ad-hoc signature, and
+the scripted GUI self-test run twice — once normally, once under `env -i` with
+`cwd=/` to reproduce what Finder gives a bundled app. It prints the app path,
+size (~93 MB, arm64) and architecture.
+
+**Gatekeeper.** The app is unsigned beyond an ad-hoc signature and is not
+notarized. A locally built bundle carries no quarantine attribute, so it just
+launches. If you ever move it through a browser, AirDrop or a zip, macOS will
+refuse it as coming from an "unidentified developer" — right-click ▸ **Open**
+once to bypass, or `xattr -dr com.apple.quarantine /Applications/PcapView.app`.
+
+**Rebuilding the icon** (only if the mark changes — the `.icns` is committed):
+
+```sh
+.venv/bin/python scripts/make_icon.py
+```
+
+### Verifying the built app by hand
+
+The automated checks drive live capture through a fake BPF socket, so they
+never touch a real capture device. Confirm these by hand after a build:
+
+- Double-click `PcapView.app` in `/Applications` — a window opens, the Dock
+  shows the PcapView icon, and the menu bar reads "PcapView", not "Python".
+- ⌘O a capture: `tls` filters to 7 rows in the sample, packet 22 reads
+  `Client Hello (SNI=example.com)`, and the detail tree shows `server_name`.
+  Packets 23–24 still show `[TLS segment of a reassembled PDU]` and
+  `Continuation Data` — the documented no-reassembly limit, unchanged.
+- Press **Start** on a live capture: either packets flow, or the ChmodBPF
+  permission dialog appears and its **Open setup guide** button opens
+  [docs/capture-setup.md](docs/capture-setup.md).
+
+### What the bundle does and does not include
+
+- Bundled: the sample capture, the capture-setup guide, and `tests/fakes.py`
+  (so `--self-test` runs inside the bundle).
+- Not declared: `CFBundleDocumentTypes`. Without a `QFileOpenEvent` handler,
+  double-clicking a `.pcap` would open an empty window and could steal the
+  default handler from Wireshark. The handler comes first, then the file type.
+- arm64 only. Building for Intel means dropping `target_arch` in the spec.
+
 ## Two filters, two languages
 
 PcapView has two filter fields and they are **not** the same language:
@@ -78,6 +132,12 @@ Semantics notes:
 
 `samples/sample.pcap` is generated — never edit it in place; modify
 `scripts/make_sample_pcap.py` and rerun it.
+
+The self-test covers dissection (including TLS/SNI), the display filters, all
+three panes, follow-stream, and the live-capture pipeline via a fake BPF
+socket. `scripts/build_app.py` runs the same check against the built `.app`, so
+one exit code says whether the bundle dissects correctly — see
+[Build the .app](#build-the-app).
 
 ## Known limitations
 
