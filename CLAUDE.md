@@ -7,11 +7,22 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
 - Reads `.pcap`/`.pcapng` files **and** captures live from an interface
   (`pcapview/capture.py`), with save-to-pcap.
 - Dissected protocols: Ethernet, IPv4, IPv6, TCP, UDP, DNS, HTTP (plaintext),
-  TLS (cleartext record/handshake only — SNI, versions, handshake types; there
-  is deliberately **no** decryption, and records split across TCP segments are
-  labeled rather than reassembled). TLS is recognized on TCP/443 only, which is
-  where scapy binds the record layer.
-  To add a protocol, use the `/add-protocol` skill.
+  TLS. To add a protocol, use the `/add-protocol` skill.
+- **TLS scope** (`pcapview/dissector.py`): the cleartext record layer and
+  handshake only — SNI, versions, handshake types, cipher lists. There is
+  deliberately **no** decryption and no key-log support; encrypted records are
+  labeled, never read. Two limits are by design, not bugs to fix casually:
+  - *Port 443 only.* That is where scapy binds the record layer, so a real
+    ClientHello on 8443 shows as plain TCP. The converse also holds: anything
+    else on 443 matches the `tls` filter atom and is shown as
+    `Continuation Data`, since a mid-record fragment and an unrelated payload
+    are indistinguishable without stream state.
+  - *No reassembly.* A handshake record spanning TCP segments (a large
+    Certificate, typically) degrades to a labeled fragment —
+    `[TLS segment of a reassembled PDU]` when a record header is present but
+    its body runs past the end, `Continuation Data` when there is no header.
+    It is never mis-parsed. Full dissection would require cross-packet state,
+    which the per-packet contract below rules out.
 - Not in scope (deliberately, for later phases): IP recon features, and a
   Burp-style intercepting proxy. Don't pull them in.
 
@@ -40,7 +51,15 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
   detected by polling `died_unexpectedly()` on each drain tick, because scapy
   swallows some socket errors and leaves `AsyncSniffer.exception` empty.
 - Both file loading and live capture must dissect through
-  `dissector.dissect_packet()` so the columns are identical.
+  `dissector.dissect_packet()` so the columns are identical. Dissection is
+  strictly **per-packet**: no cross-packet state, which is why TLS records
+  spanning segments are labeled rather than reassembled.
+- **Trust the IP header for payload length, not the layer chain.** Ethernet
+  pads frames to a 60-byte minimum and scapy hands that padding back looking
+  exactly like payload, so `_tcp_payload_len()` bounds anything read off the
+  end of a segment. Skipping it makes every bare ACK/SYN/FIN in a real capture
+  dissect as TLS. The sample generator pads its payload-less frames so the
+  tests actually cover this.
 - Saving snapshots the packet list first (`PacketTableModel.snapshot_packets`)
   so a concurrent drain can't mutate it mid-write.
 
