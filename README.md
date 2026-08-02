@@ -10,6 +10,10 @@ Reads `.pcap`/`.pcapng` files and captures live from a network interface.
 - Classic three-pane layout: packet list (No. / Time / Source / Destination /
   Protocol / Length / Info), layered detail tree, hex + ASCII dump
 - Dissects Ethernet, IPv4, IPv6, TCP, UDP, DNS, and plaintext HTTP
+- TLS: reads the cleartext parts of a handshake — the server name (SNI) an
+  HTTPS connection asks for lands right in the Info column, alongside the
+  negotiated version, handshake messages and cipher list. Encrypted records are
+  labeled as application data; **nothing is decrypted**
 - **Live capture** from a selected interface, with a BPF capture filter,
   start/stop control and a live packet counter — packets stream into the same
   panes as they arrive. Requires a one-time permission setup:
@@ -50,18 +54,20 @@ A small Wireshark-flavored subset:
 
 | Kind | Examples |
 |---|---|
-| Protocol atoms | `eth`, `ip`, `ipv6`, `tcp`, `udp`, `icmp`, `arp`, `dns`, `http` |
+| Protocol atoms | `eth`, `ip`, `ipv6`, `tcp`, `udp`, `icmp`, `arp`, `dns`, `http`, `tls` |
 | Address fields (`==`, `!=`) | `ip.addr`, `ip.src`, `ip.dst`, `ipv6.addr`, `ipv6.src`, `ipv6.dst` |
-| Numeric fields (`==`, `!=`, `>`, `<`, `>=`, `<=`) | `tcp.port`, `tcp.srcport`, `tcp.dstport`, `udp.port`, `udp.srcport`, `udp.dstport`, `frame.len` |
+| Numeric fields (`==`, `!=`, `>`, `<`, `>=`, `<=`) | `tcp.port`, `tcp.srcport`, `tcp.dstport`, `udp.port`, `udp.srcport`, `udp.dstport`, `tls.handshake.type`, `frame.len` |
+| Text fields (`==`, `!=`) | `tls.sni` |
 | Boolean | `&&`/`and`, `\|\|`/`or`, `!`/`not`, parentheses |
 
-Examples: `tcp.port == 443`, `ip.addr == 10.0.0.1 && !dns`, `(dns || http) and frame.len > 100`
+Examples: `tcp.port == 443`, `ip.addr == 10.0.0.1 && !dns`, `(dns || http) and frame.len > 100`, `tls.sni == example.com`
 
 Semantics notes:
 
 - Multi-valued fields (`ip.addr`, `tcp.port`) match `==` if **any** value matches.
 - `!=` means "**no** value equals" — more intuitive than Wireshark's any-mismatch rule.
 - Comparisons on packets lacking the field are false.
+- Text fields compare case-insensitively (hostnames are).
 
 ## Testing
 

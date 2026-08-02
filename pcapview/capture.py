@@ -104,10 +104,21 @@ class _ScapyLogRecorder(logging.Handler):
     stays None. Keeping that warning gives the user a real explanation
     instead of a bare "capture stopped".
 
-    Only records logged by the sniffer thread are kept: scapy's logger is
-    global, so dissection on the GUI thread can emit warnings that have
-    nothing to do with why the capture died.
+    Two filters keep unrelated warnings out. Only records logged by the sniffer
+    thread are considered: scapy's logger is global, so dissection on the GUI
+    thread can emit warnings that have nothing to do with why the capture died.
+    And of those, only ones that name the socket or the BPF device are kept —
+    scapy dissects on the sniffer thread too, so a packet it dislikes (an
+    unusable TLS cipher suite, a malformed header) would otherwise be reported
+    to the user as the reason their capture stopped. Both spellings matter:
+    scapy says "Socket %s failed with '%s'. It was closed." when it drops a
+    socket, but the macOS capture path this app uses logs a bare
+    "BPF recv_raw()" when the read from /dev/bpf fails. Dropping a message
+    costs only the explanatory detail; died_unexpectedly() still detects the
+    death.
     """
+
+    _CAPTURE_HINTS = ("socket", "bpf")
 
     def __init__(self):
         super().__init__(level=logging.WARNING)
@@ -118,9 +129,12 @@ class _ScapyLogRecorder(logging.Handler):
         if self.thread_id is None or threading.get_ident() != self.thread_id:
             return
         try:
-            self.last_message = record.getMessage()
+            message = record.getMessage()
         except Exception:
-            pass
+            return
+        lowered = message.lower()
+        if any(hint in lowered for hint in self._CAPTURE_HINTS):
+            self.last_message = message
 
 
 class CaptureSession:

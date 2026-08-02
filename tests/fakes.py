@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 from scapy.supersocket import SuperSocket
@@ -39,3 +40,19 @@ class FakeBpfSocket(SuperSocket):
                 os.close(fd)
             except OSError:
                 pass
+
+
+class DissectionWarningSocket(FakeBpfSocket):
+    """Warns from the sniffer thread the way scapy's dissection does.
+
+    Real captures dissect on the sniffer thread, so a packet scapy dislikes
+    (e.g. a TLS cipher suite it cannot instantiate) logs a warning there. It
+    says nothing about the capture and must not be reported as one.
+    """
+
+    MESSAGE = "TLS cipher suite not usable. Is the cryptography Python module installed?"
+
+    def recv(self, x=0):
+        packet = super().recv(x)
+        logging.getLogger("scapy.runtime").warning(self.MESSAGE)
+        return packet

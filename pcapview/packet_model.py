@@ -22,6 +22,14 @@ _PROTO_COLORS = {
 }
 _DEFAULT_BG = QColor("#ffffff")
 _FG = QColor("#000000")
+# TLS rows carry a version suffix ("TLSv1.2"), and SSLv3 is the same family.
+_TLS_COLOR = QColor("#dcf2e8")
+
+
+def proto_color(protocol: str) -> QColor:
+    if protocol.startswith(("TLS", "SSL")):
+        return _TLS_COLOR
+    return _PROTO_COLORS.get(protocol, _DEFAULT_BG)
 
 
 class PacketTableModel(QAbstractTableModel):
@@ -128,7 +136,7 @@ class PacketTableModel(QAbstractTableModel):
             if col == 6:
                 return rec.info
         elif role == Qt.BackgroundRole:
-            return QBrush(_PROTO_COLORS.get(rec.protocol, _DEFAULT_BG))
+            return QBrush(proto_color(rec.protocol))
         elif role == Qt.ForegroundRole:
             return QBrush(_FG)
         elif role == Qt.TextAlignmentRole and index.column() in (0, 5):

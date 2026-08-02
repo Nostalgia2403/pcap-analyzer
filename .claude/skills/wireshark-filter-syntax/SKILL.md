@@ -28,10 +28,23 @@ Keywords (`and`/`or`/`not`) are case-insensitive; `&&`, `||`, `!` are synonyms.
 
 ## Protocol atoms (layer-presence tests)
 
-`eth`, `ip` (IPv4), `ipv6`, `tcp`, `udp`, `icmp`, `arp`, `dns`, `http`
+`eth`, `ip` (IPv4), `ipv6`, `tcp`, `udp`, `icmp`, `arp`, `dns`, `http`, `tls`
 
 `http` is true when scapy dissected an `HTTPRequest` or `HTTPResponse` layer
 (plaintext HTTP, port-80 style binding).
+
+`tls` is true when the packet carries a TLS record, or carries bytes left over
+from one split across TCP segments. Two consequences worth knowing:
+
+- **TLS is only recognized on TCP/443.** scapy binds the record layer to that
+  port, so a genuine ClientHello on 8443 or 993 comes out as plain `tcp`.
+- **Conversely, anything else on 443 matches `tls`** and is shown as
+  `Continuation Data`, because a mid-record fragment and an unrelated payload
+  are indistinguishable without stream state, which per-packet dissection does
+  not have. This mirrors Wireshark's default "decode 443 as TLS".
+
+Bare ACK/SYN/FIN packets of a TLS connection carry no record and so are **not**
+matched by `tls` (use `tcp.port == 443` for the whole conversation).
 
 ## Fields
 
@@ -41,11 +54,19 @@ Keywords (`and`/`or`/`not`) are case-insensitive; `&&`, `||`, `!` are synonyms.
 | `ipv6.addr`, `ipv6.src`, `ipv6.dst` | address | `==` `!=` |
 | `tcp.port`, `tcp.srcport`, `tcp.dstport` | numeric | `==` `!=` `>` `<` `>=` `<=` |
 | `udp.port`, `udp.srcport`, `udp.dstport` | numeric | `==` `!=` `>` `<` `>=` `<=` |
+| `tls.sni` | text | `==` `!=` |
+| `tls.handshake.type` | numeric | `==` `!=` `>` `<` `>=` `<=` |
 | `frame.len` | numeric | `==` `!=` `>` `<` `>=` `<=` |
 
 Address values are normalized with Python's `ipaddress` module, so
 `ipv6.addr == 2001:DB8::5` matches `2001:db8::5`. Numeric values accept
 `0x`-prefixed hex (parsed with `int(v, 0)`).
+
+Text values compare **case-insensitively** (both sides are lowercased), since
+`tls.sni` holds a hostname. Ordering operators are rejected on text fields.
+`tls.sni` is only set on a ClientHello; `tls.handshake.type` uses the IANA
+handshake numbers (`1` client hello, `2` server hello, `11` certificate,
+`14` server hello done, `16` client key exchange).
 
 ## Semantics (deliberate differences from Wireshark)
 
@@ -65,4 +86,6 @@ ip.addr == 10.0.0.1 && !dns
 (dns || http) and frame.len > 100
 udp.port == 53 and ipv6
 not (tcp && !http)
+tls.sni == example.com
+tls && tls.handshake.type == 1
 ```

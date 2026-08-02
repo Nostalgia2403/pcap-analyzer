@@ -7,22 +7,33 @@ No Qt required — exercises only the core (Qt-free) modules.
 
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(__file__), "..")))
 
-from scapy.layers.inet import TCP, UDP  # noqa: E402
+from scapy.layers.inet import IP, TCP, UDP  # noqa: E402
+from scapy.layers.l2 import Ether  # noqa: E402
+from scapy.packet import Raw  # noqa: E402
 
-from tests.fakes import FakeBpfSocket  # noqa: E402
+from tests.fakes import DissectionWarningSocket, FakeBpfSocket  # noqa: E402
 from pcapview.capture import (  # noqa: E402
     CaptureError,
     CaptureSession,
     list_interfaces,
     wrap_socket_error,
 )
-from pcapview.dissector import dissect_packet, load_pcap, is_http  # noqa: E402
+from pcapview.dissector import (  # noqa: E402
+    build_layer_tree,
+    dissect_packet,
+    is_http,
+    is_tls,
+    load_pcap,
+    tls_handshake_types,
+    tls_sni,
+)
 from pcapview.filters import FilterError, compile_filter  # noqa: E402
 from pcapview.stream import CLIENT, SERVER, reassemble_stream  # noqa: E402
 
@@ -56,7 +67,7 @@ def wait_until(predicate, timeout=3.0, interval=0.02):
 def main():
     print("== dissection ==")
     records = load_pcap(SAMPLE)
-    check("packet count", len(records) == 19, f"(got {len(records)})")
+    check("packet count", len(records) == 33, f"(got {len(records)})")
 
     first = records[0]
     check("first packet is DNS", first.protocol == "DNS", f"(got {first.protocol})")
@@ -83,6 +94,137 @@ def main():
     check("TCP SYN info", "[SYN]" in syn.info and "52344 → 80" in syn.info,
           f"(got {syn.info!r})")
 
+    backwards = [(a.number, b.number) for a, b in zip(records, records[1:])
+                 if b.time < a.time]
+    check("capture clock never goes backwards", not backwards, f"(at {backwards})")
+
+    # scapy's load_layer() injects hundreds of names into builtins, where a
+    # typo could silently resolve; importing the layer module must not.
+    probe = subprocess.run(
+        [sys.executable, "-c",
+         "import builtins;b=set(vars(builtins));import pcapview.dissector;"
+         "print(len(set(vars(builtins))-b))"],
+        capture_output=True, text=True,
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    check("importing the dissector does not pollute builtins",
+          probe.returncode == 0 and probe.stdout.strip() == "0",
+          f"(added {probe.stdout.strip() or probe.stderr[-200:]!r})")
+
+    print("== tls ==")
+
+    hello = next(r for r in records if "Client Hello" in r.info)
+    check("ClientHello is TLSv1.2", hello.protocol == "TLSv1.2",
+          f"(got {hello.protocol})")
+    check("ClientHello info carries SNI",
+          hello.info == "Client Hello (SNI=example.com)", f"(got {hello.info!r})")
+    check("SNI extracted", tls_sni(hello.pkt) == "example.com",
+          f"(got {tls_sni(hello.pkt)!r})")
+    check("handshake type is client_hello", tls_handshake_types(hello.pkt) == [1],
+          f"(got {tls_handshake_types(hello.pkt)})")
+
+    server_hello = next(r for r in records if "Server Hello," in r.info)
+    check("ServerHello labeled with the split certificate record",
+          server_hello.info == "Server Hello, [TLS segment of a reassembled PDU]",
+          f"(got {server_hello.info!r})")
+    check("ServerHelloDone dissected",
+          any(r.info == "Server Hello Done" for r in records))
+    check("post-key-exchange handshake shown as encrypted",
+          any("Encrypted Handshake Message" in r.info for r in records))
+
+    app_data = [r for r in records if r.info == "Application Data"]
+    check("encrypted payload labeled as TLS application data",
+          len(app_data) == 1 and app_data[0].protocol == "TLSv1.2",
+          f"(got {[(r.number, r.protocol) for r in app_data]})")
+
+    # A record split across segments must be labeled, never mis-parsed. The two
+    # halves read differently: the first still has a record header whose body
+    # runs off the end, the second is bare mid-record bytes.
+    check("split certificate head marked as a continued PDU",
+          server_hello.info.endswith("[TLS segment of a reassembled PDU]"))
+    tail = next(r for r in records if r.number == server_hello.number + 1)
+    check("split certificate tail marked as continuation data",
+          tail.info == "Continuation Data", f"(got {tail.info!r})")
+    check("continuation has no parseable version", tail.protocol == "TLS",
+          f"(got {tail.protocol})")
+
+    # Records scapy stops parsing at (an encrypted Finished after a
+    # ChangeCipherSpec) are complete, not fragments — they must not be
+    # reported as a continued PDU.
+    finished = [r for r in records if "Change Cipher Spec" in r.info]
+    check("complete records after a CCS are not called fragments",
+          len(finished) == 2
+          and all(r.info.endswith("Encrypted Handshake Message") for r in finished),
+          f"(got {[r.info for r in finished]})")
+
+    check("HTTP traffic is never mistaken for TLS",
+          not any(is_tls(r.pkt) for r in records if TCP in r.pkt
+                  and 80 in (r.pkt[TCP].sport, r.pkt[TCP].dport)))
+
+    # The record-header signature is weak, so the split-record fallback is only
+    # trusted on TCP/443; the same bytes elsewhere must stay plain TCP.
+    def probe(dport):
+        return Ether(bytes(
+            Ether() / IP(src="10.0.0.5", dst="93.184.216.34")
+            / TCP(sport=52347, dport=dport, flags="PA")
+            / Raw(b"\x16\x03\x03\x0f\xa0" + b"\xab" * 64)))
+
+    check("split-record signature is honored on 443", is_tls(probe(443)))
+    check("split-record signature is ignored off 443", not is_tls(probe(9999)))
+
+    # scapy decodes everything on 443 as TLS, so non-TLS traffic there is shown
+    # as continuation data rather than being silently claimed as a split record.
+    def payload_on_443(blob):
+        return dissect_packet(Ether(bytes(
+            Ether() / IP(src="10.0.0.5", dst="93.184.216.34")
+            / TCP(sport=52348, dport=443, flags="PA") / Raw(blob))), 1, 0.0)
+
+    plain = payload_on_443(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    check("non-TLS traffic on 443 is not claimed as a split record",
+          plain.info == "Continuation Data", f"(got {plain.info!r})")
+
+    # Ethernet pads frames to 60 bytes, and that padding must not be mistaken
+    # for payload — otherwise every bare ACK/SYN/FIN of a real HTTPS capture
+    # loses its flags line and starts matching `tls`.
+    padded = [r for r in records if TCP in r.pkt and r.length == 60
+              and 443 in (r.pkt[TCP].sport, r.pkt[TCP].dport)]
+    check("sample contains padded frames on 443", len(padded) == 7,
+          f"(got {len(padded)})")
+    check("padded frames on 443 stay TCP",
+          all(r.protocol == "TCP" and not is_tls(r.pkt) for r in padded),
+          f"(got {sorted({r.protocol for r in padded})})")
+    check("padded ACK keeps its flags in the info column",
+          all("[" in r.info and "Seq=" in r.info for r in padded),
+          f"(got {padded[0].info!r})")
+
+    bare_ack = Ether(bytes(
+        Ether() / IP(src="10.0.0.5", dst="93.184.216.34")
+        / TCP(sport=52346, dport=443, flags="A", seq=1, ack=1)))
+    grown = Ether(bytes(bare_ack) + b"\x00" * (60 - len(bytes(bare_ack))))
+    check("a NIC-padded ACK is not TLS", not is_tls(grown))
+    check("padding does not displace the TCP info line",
+          dissect_packet(grown, 1, 0.0).info == dissect_packet(bare_ack, 1, 0.0).info)
+
+    # A segment can hold thousands of tiny records; the Info cell must not grow
+    # without bound.
+    flood = payload_on_443(b"\x17\x03\x03\x00\x01\xaa" * 5000)
+    check("info stays bounded on a record flood",
+          len(flood.info) < 400 and flood.info.endswith("…"),
+          f"(got {len(flood.info)} chars)")
+
+    # The detail pane renders from a Qt selection slot, so a malformed record
+    # must degrade to a placeholder rather than raise.
+    hello_bytes = bytearray(hello.raw)
+    name_at = hello_bytes.find(b"example.com")
+    hello_bytes[name_at - 1] -= 1  # leaves a truncated second SNI entry
+    malformed = Ether(bytes(hello_bytes))
+    try:
+        tree = build_layer_tree(malformed)
+        check("malformed TLS extension does not break the detail tree",
+              any(name.startswith("TLS") for name, _rows in tree))
+    except Exception as exc:
+        check("malformed TLS extension does not break the detail tree", False,
+              f"(raised {type(exc).__name__}: {exc})")
+
     print("== filters ==")
 
     def count(expr):
@@ -92,15 +234,25 @@ def main():
     ground_tcp = sum(1 for r in records if TCP in r.pkt)
     ground_udp = sum(1 for r in records if UDP in r.pkt)
     ground_http = sum(1 for r in records if is_http(r.pkt))
+    ground_tls = sum(1 for r in records if is_tls(r.pkt))
 
-    check("tcp.port == 80", count("tcp.port == 80") == ground_tcp == 12)
+    check("tcp covers both sessions", ground_tcp == 26, f"(got {ground_tcp})")
+    check("tcp.port == 80", count("tcp.port == 80") == 12)
+    check("tcp.port == 443", count("tcp.port == 443") == 14)
     check("udp", count("udp") == ground_udp == 7)
     check("dns", count("dns") == 6)
     check("http", count("http") == ground_http == 3)
-    check("ip.addr == 10.0.0.5", count("ip.addr == 10.0.0.5") == 16)
+    check("tls", count("tls") == ground_tls == 7)
+    check("tls.sni == example.com", count("tls.sni == example.com") == 1)
+    check("tls.sni is case-insensitive", count("tls.sni == EXAMPLE.CoM") == 1)
+    check("tls.sni != other host", count("tls.sni != elsewhere.test") == 1)
+    check("tls.handshake.type == 1", count("tls.handshake.type == 1") == 1)
+    check("tls.handshake.type == 2", count("tls.handshake.type == 2") == 1)
+    check("ip.addr == 10.0.0.5", count("ip.addr == 10.0.0.5") == 30)
     check("ip.src == 8.8.8.8", count("ip.src == 8.8.8.8") == 2)
     check("ipv6.addr == 2001:db8::5", count("ipv6.addr == 2001:db8::5") == 2)
-    check("tcp && !http", count("tcp && !http") == ground_tcp - ground_http == 9)
+    check("tcp && !http", count("tcp && !http") == ground_tcp - ground_http == 23)
+    check("tls && !tcp is empty", count("tls && !tcp") == 0)
     check("dns || http", count("dns || http") == 9)
     check("udp.port == 53 and ipv6", count("udp.port == 53 and ipv6") == 2)
     check("frame.len > 300", count("frame.len > 300")
@@ -113,8 +265,26 @@ def main():
                  and r.pkt["IP"].src != "10.0.0.5" and r.pkt["IP"].dst != "10.0.0.5"))
     check("blank filter is None", compile_filter("   ") is None)
 
+    # Filter accessors run with no try/except around them (MainWindow applies
+    # the predicate directly), so a malformed packet must not break filtering.
+    hostile = []
+    for cut in range(1, 40):
+        hostile.append(dissect_packet(Ether(bytes(hello.raw)[:-cut]), 1, 0.0))
+    mangled = bytearray(hello.raw)
+    mangled[mangled.find(b"example.com") - 1] -= 1
+    hostile.append(dissect_packet(Ether(bytes(mangled)), 1, 0.0))
+    try:
+        survived = sum(1 for expr in ("tls", "tls.sni == example.com",
+                                      "tls.handshake.type == 1")
+                       for r in hostile if compile_filter(expr)(r) is not None)
+        check("malformed packets survive filter evaluation",
+              survived == len(hostile) * 3, f"(got {survived})")
+    except Exception as exc:
+        check("malformed packets survive filter evaluation", False,
+              f"(raised {type(exc).__name__}: {exc})")
+
     for bad in ("bogus == 1", "tcp &&", "ip.addr == notanip", "tcp.port == x",
-                "(dns", "ip.addr > 10.0.0.1"):
+                "(dns", "ip.addr > 10.0.0.1", "tls.sni > example.com"):
         try:
             compile_filter(bad)
             check(f"rejects {bad!r}", False)
@@ -249,6 +419,18 @@ def main():
     check("unrelated warnings are not treated as capture errors",
           noisy.error is None, f"(got {noisy.error})")
     noisy.stop()
+
+    # Dissection warnings share the sniffer thread with the capture, so they
+    # must not be mistaken for the reason a capture ended.
+    dissecting = CaptureSession(
+        "fake0",
+        socket_factory=lambda **kw: DissectionWarningSocket(sample_packets),
+    )
+    dissecting.start()
+    wait_until(lambda: dissecting.packet_count + dissecting.pending_count >= 3)
+    check("dissection warnings are not treated as capture errors",
+          dissecting.error is None, f"(got {dissecting.error})")
+    dissecting.stop()
 
     reused = CaptureSession("fake0", socket_factory=lambda **kw: FakeBpfSocket([]))
     reused.start()

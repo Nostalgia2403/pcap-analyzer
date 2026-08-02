@@ -6,7 +6,11 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
 
 - Reads `.pcap`/`.pcapng` files **and** captures live from an interface
   (`pcapview/capture.py`), with save-to-pcap.
-- Dissected protocols: Ethernet, IPv4, IPv6, TCP, UDP, DNS, HTTP (plaintext).
+- Dissected protocols: Ethernet, IPv4, IPv6, TCP, UDP, DNS, HTTP (plaintext),
+  TLS (cleartext record/handshake only — SNI, versions, handshake types; there
+  is deliberately **no** decryption, and records split across TCP segments are
+  labeled rather than reassembled). TLS is recognized on TCP/443 only, which is
+  where scapy binds the record layer.
   To add a protocol, use the `/add-protocol` skill.
 - Not in scope (deliberately, for later phases): IP recon features, and a
   Burp-style intercepting proxy. Don't pull them in.

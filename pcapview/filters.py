@@ -25,7 +25,7 @@ from scapy.layers.inet import IP, TCP, UDP, ICMP
 from scapy.layers.inet6 import IPv6
 from scapy.layers.l2 import ARP, Ether
 
-from .dissector import PacketRecord, is_http
+from .dissector import PacketRecord, is_http, is_tls, tls_handshake_types, tls_sni
 
 
 class FilterError(ValueError):
@@ -42,6 +42,7 @@ PROTOCOLS = {
     "arp": lambda r: ARP in r.pkt,
     "dns": lambda r: DNS in r.pkt,
     "http": lambda r: is_http(r.pkt),
+    "tls": lambda r: is_tls(r.pkt),
 }
 
 
@@ -73,7 +74,13 @@ def _udp_ports(r: PacketRecord, attrs):
     return []
 
 
-# field name -> (kind, accessor). kind: "addr" (IP compare) or "num" (int compare).
+def _tls_sni_values(r: PacketRecord):
+    sni = tls_sni(r.pkt)
+    return [sni] if sni else []
+
+
+# field name -> (kind, accessor). kind: "addr" (IP compare), "num" (int compare)
+# or "str" (case-insensitive equality).
 FIELDS = {
     "ip.addr": ("addr", lambda r: _ip_values(r, ("src", "dst"))),
     "ip.src": ("addr", lambda r: _ip_values(r, ("src",))),
@@ -87,6 +94,8 @@ FIELDS = {
     "udp.port": ("num", lambda r: _udp_ports(r, ("sport", "dport"))),
     "udp.srcport": ("num", lambda r: _udp_ports(r, ("sport",))),
     "udp.dstport": ("num", lambda r: _udp_ports(r, ("dport",))),
+    "tls.sni": ("str", _tls_sni_values),
+    "tls.handshake.type": ("num", lambda r: tls_handshake_types(r.pkt)),
     "frame.len": ("num", lambda r: [r.length]),
 }
 
@@ -173,6 +182,11 @@ class _Compare(_Node):
                 self.value = int(raw_value, 0)
             except ValueError:
                 raise FilterError(f"{field} needs a numeric value, got {raw_value!r}")
+        elif self.kind == "str":
+            if op not in ("==", "!="):
+                raise FilterError(f"Operator {op} not supported for text field {field}")
+            # Hostnames are case-insensitive, so both sides are folded.
+            self.value = raw_value.lower()
         else:
             if op not in ("==", "!="):
                 raise FilterError(f"Operator {op} not supported for address field {field}")
@@ -183,6 +197,8 @@ class _Compare(_Node):
 
     def _normalized(self, record):
         vals = self.accessor(record)
+        if self.kind == "str":
+            return [str(v).lower() for v in vals]
         if self.kind == "addr":
             out = []
             for v in vals:
