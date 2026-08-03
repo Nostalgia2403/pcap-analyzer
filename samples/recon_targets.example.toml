@@ -1,0 +1,33 @@
+# Example recon allow-list for PcapView.
+#
+# This file is INERT — it is shipped as a template and is never loaded.
+# Copy it to ~/.config/pcapview/recon_targets.toml and replace every entry
+# with infrastructure you own or have written authorization to assess.
+#
+# Every address here is from RFC 5737 / RFC 2606 documentation space, so a
+# copy left unedited cannot reach anyone's real infrastructure.
+#
+# Full documentation: docs/recon-authorization.md
+
+# A domain, including everything under it. subdomains = true also lets the
+# certificate-transparency search use its wildcard form.
+[[target]]
+domain = "example.com"
+subdomains = true
+note = "prod web — authorized YYYY-MM-DD, ticket REF-0000"
+
+# A domain with no subdomain authorization: only the apex is in scope.
+[[target]]
+domain = "example.net"
+note = "apex only — subdomains are another team's"
+
+# A single address.
+[[target]]
+ip = "203.0.113.10"
+note = "mail relay — authorized YYYY-MM-DD"
+
+# A range. Any address inside it is authorized; a range is scope, not a
+# selectable target.
+[[target]]
+cidr = "203.0.113.0/24"
+note = "colo range — authorized YYYY-MM-DD"

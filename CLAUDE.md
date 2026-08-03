@@ -23,13 +23,33 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
     its body runs past the end, `Continuation Data` when there is no header.
     It is never mis-parsed. Full dissection would require cross-packet state,
     which the per-packet contract below rules out.
-- Not in scope (deliberately, for later phases): IP recon features, and a
-  Burp-style intercepting proxy. Don't pull them in.
+- **Recon scope** (`pcapview/recon*.py`): passive reconnaissance against
+  targets the user explicitly authorized in `recon_targets.toml`. In scope —
+  DNS records, reverse DNS, RDAP (falling back to port-43 WHOIS only where a
+  TLD has no RDAP), certificate-transparency history via crt.sh, and
+  ASN/prefix/country via Team Cymru. Every provider queries a **third-party
+  data source; none connects to the target itself.** Use the
+  `recon-conventions` skill before touching it. Deliberate limits, not gaps:
+  - *No active techniques.* No port scanning, service probing, banner grabbing
+    or brute-forcing, and no requests to the target.
+  - *No CDN-origin-bypass features.* CT results list every name in the log
+    because that is what the log contains; nothing here exists to defeat origin
+    protection, and the allow-list bounds every lookup regardless.
+  - *No credentials, so no passive-DNS history* (every source needs a key) and
+    *no city-level GeoIP*. CT issuance dates are the historical view that ships.
+  - *Derivation is one hop and user-triggered.* A discovered IP or CT name is
+    inert until the user explicitly asks for it; nothing fans out on its own.
+- Not in scope (deliberately, for later phases): a Burp-style intercepting
+  proxy. Don't pull it in.
 
 ## Stack & running it
 
 - Python 3.12 virtualenv at `.venv/` (created with Homebrew `python3.12`).
-  Dependencies: PySide6, scapy (`requirements.txt`).
+  Dependencies: PySide6, scapy (`requirements.txt`). **Recon added no runtime
+  dependency** — DNS-over-HTTPS, RDAP, crt.sh and WHOIS all run on stdlib
+  `urllib`/`socket`, and the allow-list parses with stdlib `tomllib`. Keep it
+  that way; a lookup library with plugin-style imports is the same packaging
+  hazard class as scapy's lazy layer loading (see below).
 - Run the app: `.venv/bin/python main.py [samples/sample.pcap]`
 - Scripted GUI check: `.venv/bin/python main.py --self-test samples/sample.pcap`
   (exits 0 on pass).
@@ -45,9 +65,14 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
   refactor the entry point in a way that breaks `python main.py` or
   `--self-test`.
 - **Bundled data** (`tests/fakes.py`, `samples/sample.pcap`,
-  `docs/capture-setup.md`) is resolved through `pcapview/resources.py`, which
-  is Qt-free and works frozen or from a checkout. Never hardcode a repo-relative
-  path in `pcapview/` — it will not exist for a `.app` user.
+  `docs/capture-setup.md`, `docs/recon-authorization.md`,
+  `samples/recon_targets.example.toml`) is resolved through
+  `pcapview/resources.py`, which is Qt-free and works frozen or from a
+  checkout. Never hardcode a repo-relative path in `pcapview/` — it will not
+  exist for a `.app` user. Adding a bundled file means editing **three**
+  places: `datas` in the spec, `must_exist` in `build_app.py`, and the
+  "Bundled:" list in the README. A real recon allow-list is **never** bundled —
+  the example uses RFC 5737/2606 documentation space only.
 - **scapy needs `collect_submodules`.** `scapy/layers/all.py` `importlib`s ~52
   layers and `scapy/data.py` imports `scapy.libs.{manuf,ethertypes,
   bluetoothids}` from inside function bodies. Static analysis sees none of it.
@@ -67,7 +92,8 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
 ## Architecture rules
 
 - `pcapview/dissector.py`, `pcapview/filters.py`, `pcapview/stream.py`,
-  `pcapview/capture.py` and `pcapview/resources.py` are the Qt-free core —
+  `pcapview/capture.py`, `pcapview/resources.py`, `pcapview/recon_targets.py`,
+  `pcapview/recon_net.py` and `pcapview/recon.py` are the Qt-free core —
   never import PySide6 there; headless tests depend on it.
 - The filter grammar is documented in the `wireshark-filter-syntax` skill; keep
   that skill in sync with `filters.py` changes.
@@ -90,6 +116,31 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
   tests actually cover this.
 - Saving snapshots the packet list first (`PacketTableModel.snapshot_packets`)
   so a concurrent drain can't mutate it mid-write.
+- **Recon egress choke point**: `pcapview/recon_net.py` is the *only* module in
+  the repo that may import `urllib`, `socket`, `ssl`, `http.client` or
+  `requests`, and every one of its entry points takes an `AllowedTarget` rather
+  than a `str`. That is what makes the allow-list a boundary the type system
+  enforces instead of a convention each call site must remember. The token is
+  not a shared sentinel but an HMAC bound to its own fields, so `replace()`,
+  `copy` and pickle cannot move it to another host, and every egress point
+  re-checks it with `verify()` — `frozen=True` does not stop
+  `object.__setattr__`, so a construction-time check alone would miss a swap.
+  A smoke-test `ast` scan walks `pcapview/` recursively and fails the build if
+  any other module gains a socket-opening import (the list is wider than the
+  obvious four — `QtNetwork`, `asyncio`, `subprocess` and `webbrowser` are all
+  in it); a `PreToolUse` hook (`guard_recon.py`) blocks it earlier still.
+- **Recon threading contract**: mirrors capture's. Worker threads only append
+  `ReconEvent` to the `ReconSession` deque, never touching Qt; the GUI drains
+  on a `QTimer` (`ReconWindow._drain_session`). `submit()` authorizes
+  synchronously in the caller's thread so an unauthorized target raises
+  `TargetNotAllowed` before any thread exists. `stop()` sets a cancel flag and
+  never joins on the GUI thread — workers are daemons bounded by the per-request
+  timeout, and results arriving after cancellation are discarded.
+- Recon is a **separate top-level window** (`ReconWindow`), not a tab in the
+  three-pane layout: it has no packets, no selection and no hex, and a tool that
+  makes outbound requests should not look like the passive local viewer. It is
+  reached from `Tools ▸ Recon…` or from a packet's context menu, where the entry
+  is greyed out unless that address is already allow-listed.
 
 ## Hard rules
 
@@ -101,7 +152,24 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
   `sudo`. BPF capture access is a one-time setup the *user* performs — document
   it in `docs/capture-setup.md` and point them there. The app must detect
   missing capture permission and explain it, never crash or auto-fix.
+- **Recon runs only against `recon_targets.toml`.** Never look up a target that
+  is not in the user's allow-list, never add a UI path that accepts a typed
+  target, and never bypass `AllowList.authorize()` for a "quick check" — it
+  raises `TargetNotAllowed` rather than returning a falsy value precisely so a
+  skipped check cannot become a silent lookup. Never construct an
+  `AllowedTarget` directly; never add a network call outside
+  `pcapview/recon_net.py`. A missing config file means **zero** authorized
+  targets, never "allow all". Read the `recon-conventions` skill before
+  changing any of this, and never perform recon from the shell (`curl`, `dig`,
+  `whois`) to work around the module — a hook blocks it, and the module exists
+  because the shell cannot tell an authorized target from an unauthorized one.
+- **Never let the test suite touch the network.** Recon tests inject fakes at
+  the transport seam (`opener=` / `connect=`) so the real request logic still
+  runs, and redirect `PCAPVIEW_RECON_TARGETS` and `PCAPVIEW_RECON_AUDIT_LOG`
+  into a temp dir so they never write to the developer's `~/.config`.
 - **Always run `tests/test_smoke.py`** — and the `--self-test` GUI check for UI
   changes — before considering any dissection/filter change done. Use the
-  `test-runner` subagent for this, and the `dissector-reviewer` subagent to
-  review dissector/filter changes before calling them complete.
+  `test-runner` subagent for this, the `dissector-reviewer` subagent to
+  review dissector/filter changes, and the `recon-reviewer` subagent (not
+  `dissector-reviewer`) for anything under `pcapview/recon*.py`, before calling
+  them complete.

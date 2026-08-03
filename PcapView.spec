@@ -74,6 +74,11 @@ datas = [
     (os.path.join(PROJECT, "tests", "fakes.py"), "tests"),
     (os.path.join(PROJECT, "samples", "sample.pcap"), "samples"),
     (os.path.join(PROJECT, "docs", "capture-setup.md"), "docs"),
+    # Opened from the recon window when no allow-list exists yet, plus the
+    # template it points the user at. Never ship a real allow-list — the
+    # example uses RFC 5737/2606 documentation space only.
+    (os.path.join(PROJECT, "docs", "recon-authorization.md"), "docs"),
+    (os.path.join(PROJECT, "samples", "recon_targets.example.toml"), "samples"),
 ]
 
 

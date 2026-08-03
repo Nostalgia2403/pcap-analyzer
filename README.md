@@ -23,6 +23,13 @@ Reads `.pcap`/`.pcapng` files and captures live from a network interface.
   working identically on loaded files and live captures
 - Follow TCP Stream: right-click a TCP packet → reconstructed conversation,
   client in red / server in blue, retransmissions deduplicated
+- **Passive recon** (Tools ▸ Recon…), in its own window: DNS records, reverse
+  DNS, RDAP/WHOIS, certificate-transparency history and ASN/country for
+  targets you have authorized. Every lookup asks a third-party service —
+  nothing ever connects to the target. **Runs only against targets listed in
+  `~/.config/pcapview/recon_targets.toml`**; there is no free-text target box,
+  and with no config file recon is simply disabled. See
+  [docs/recon-authorization.md](docs/recon-authorization.md)
 
 ## Setup & run
 
@@ -81,8 +88,10 @@ never touch a real capture device. Confirm these by hand after a build:
 
 ### What the bundle does and does not include
 
-- Bundled: the sample capture, the capture-setup guide, and `tests/fakes.py`
-  (so `--self-test` runs inside the bundle).
+- Bundled: the sample capture, the capture-setup guide, the recon
+  authorization guide, the example recon allow-list, and `tests/fakes.py`
+  (so `--self-test` runs inside the bundle). A real recon allow-list is never
+  bundled — the example contains only documentation-range addresses.
 - Not declared: `CFBundleDocumentTypes`. Without a `QFileOpenEvent` handler,
   double-clicking a `.pcap` would open an empty window and could steal the
   default handler from Wireshark. The handler comes first, then the file type.
