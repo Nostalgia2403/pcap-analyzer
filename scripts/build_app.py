@@ -73,11 +73,6 @@ def check_structure():
         APP / "Contents" / "Resources" / "samples" / "sample.pcap",
         APP / "Contents" / "Resources" / "docs" / "capture-setup.md",
         APP / "Contents" / "Resources" / "tests" / "fakes.py",
-        APP / "Contents" / "Resources" / "docs" / "recon-authorization.md",
-        APP / "Contents" / "Resources" / "samples" / "recon_targets.example.toml",
-        # Without this every recon HTTPS provider fails certificate
-        # verification in the bundle while WHOIS still works.
-        APP / "Contents" / "Resources" / "certifi" / "cacert.pem",
     ]
     missing = [p for p in must_exist if not p.exists()]
 

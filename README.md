@@ -23,13 +23,12 @@ Reads `.pcap`/`.pcapng` files and captures live from a network interface.
   working identically on loaded files and live captures
 - Follow TCP Stream: right-click a TCP packet → reconstructed conversation,
   client in red / server in blue, retransmissions deduplicated
-- **Passive recon** (Tools ▸ Recon…), in its own window: DNS records, reverse
-  DNS, RDAP/WHOIS, certificate-transparency history and ASN/country for
-  targets you have authorized. Every lookup asks a third-party service —
-  nothing ever connects to the target. **Runs only against targets listed in
-  `~/.config/pcapview/recon_targets.toml`**; there is no free-text target box,
-  and with no config file recon is simply disabled. See
-  [docs/recon-authorization.md](docs/recon-authorization.md)
+
+**PcapView opens no network connections.** It reads capture files and a BPF
+device, and nothing else — a smoke test walks `pcapview/` with `ast` and fails
+the build if any module gains a networking import, with no exempt module.
+Passive reconnaissance used to live here as a second window; it is now its own
+tool, [ReconView](https://github.com/Nostalgia2403/reconview).
 
 ## Setup & run
 
@@ -88,18 +87,9 @@ never touch a real capture device. Confirm these by hand after a build:
 
 ### What the bundle does and does not include
 
-- Bundled: the sample capture, the capture-setup guide, the recon
-  authorization guide, the example recon allow-list, `tests/fakes.py`
-  (so `--self-test` runs inside the bundle), and certifi's `cacert.pem`. A
-  real recon allow-list is never bundled — the example contains only
-  documentation-range addresses.
-- The CA bundle is not optional. A frozen app has no OpenSSL installation
-  behind it, so without it recon's HTTPS providers fail with
-  `CERTIFICATE_VERIFY_FAILED` on the user's machine while port-43 WHOIS keeps
-  working — which reads like a provider outage, not a packaging bug.
-  `PcapView.app/Contents/MacOS/PcapView --recon-live-check` makes one real
-  lookup against an allow-listed target and exits 0/1, which is the way to
-  confirm it after a build.
+- Bundled: the sample capture, the capture-setup guide, and `tests/fakes.py`
+  (so `--self-test` runs inside the bundle).
+- No CA trust store, because nothing here makes an HTTPS request.
 - Not declared: `CFBundleDocumentTypes`. Without a `QFileOpenEvent` handler,
   double-clicking a `.pcap` would open an empty window and could steal the
   default handler from Wireshark. The handler comes first, then the file type.

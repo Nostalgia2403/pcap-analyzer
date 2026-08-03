@@ -7,9 +7,3 @@ __pycache__/
 # a normal build does not need scripts/make_icon.py.
 build/
 dist/
-
-# A real recon allow-list names infrastructure someone authorized an
-# assessment of — never commit one. It belongs in ~/.config/pcapview/.
-# samples/recon_targets.example.toml is the committed template and is inert.
-recon_targets.toml
-recon-audit.log

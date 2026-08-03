@@ -43,8 +43,6 @@ from .filters import FilterError, compile_filter
 from .follow_stream import FollowStreamDialog
 from .hex_view import HexView
 from .packet_model import PacketTableModel
-from .recon_targets import ReconConfigError, load_allow_list
-from .recon_window import ReconWindow
 from .resources import resource_path
 
 DRAIN_INTERVAL_MS = 100
@@ -205,13 +203,6 @@ class MainWindow(QMainWindow):
         file_menu = self.menuBar().addMenu("&File")
         file_menu.addAction(open_action)
         file_menu.addAction(self.save_action)
-
-        recon_menu_action = QAction("&Recon…", self)
-        recon_menu_action.triggered.connect(lambda: self.open_recon_window())
-        tools_menu = self.menuBar().addMenu("&Tools")
-        tools_menu.addAction(recon_menu_action)
-
-        self._recon_window = None
 
         if have_capture_permission():
             self.statusBar().showMessage("Open a .pcap/.pcapng file (⌘O) or start a live capture")
@@ -497,7 +488,7 @@ class MainWindow(QMainWindow):
         self.detail.show_packet(rec)
         self.hexview.show_bytes(rec.raw if rec else None)
 
-    # --- follow stream / recon -----------------------------------------------
+    # --- follow stream ---------------------------------------------------------
     def _context_menu(self, pos):
         rec = self.model.record_at(self.table.indexAt(pos).row())
         if rec is None:
@@ -506,47 +497,13 @@ class MainWindow(QMainWindow):
         follow = menu.addAction("Follow TCP Stream")
         follow.setEnabled(TCP in rec.pkt)
 
-        # Loaded fresh on every right-click rather than cached: the allow-list
-        # is a small local file the user may have just edited, and this is
-        # not a hot path. A malformed file must not take the whole context
-        # menu down with it — Follow TCP Stream has nothing to do with recon,
-        # and inside the .app a traceback on stderr is invisible. Offer no
-        # recon entries and let the recon window explain the problem.
-        try:
-            recon_allow = load_allow_list()
-        except ReconConfigError:
-            recon_allow = None
-        recon_actions = {}
-        for label, address in (("source", rec.src), ("destination", rec.dst)):
-            if not address or recon_allow is None:
-                continue
-            allowed = recon_allow.is_allowed(address)
-            action = menu.addAction(f"Look up {address} ({label}) in Recon…")
-            action.setEnabled(allowed)
-            if not allowed:
-                action.setToolTip("not in recon_targets.toml")
-            recon_actions[action] = address
-
-        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-        if chosen is follow:
+        if menu.exec(self.table.viewport().mapToGlobal(pos)) is follow:
             self.open_follow_stream(rec)
-        elif chosen in recon_actions:
-            self.open_recon_window(target=recon_actions[chosen])
 
     def open_follow_stream(self, rec):
         dialog = FollowStreamDialog(self.model.all_records, rec, self)
         dialog.show()
         return dialog
-
-    def open_recon_window(self, target=None, net=None):
-        # Keeping the strong reference on self is deliberate: without it,
-        # PySide6 would garbage-collect the window right after show() returns.
-        window = ReconWindow(self, net=net)
-        window.show()
-        if target:
-            window.select_target(target)
-        self._recon_window = window
-        return window
 
     def closeEvent(self, event):
         self.capture_timer.stop()
@@ -622,82 +579,6 @@ class MainWindow(QMainWindow):
                 state["file_packets"] = self.model.total_count
                 state["dns_count"] = dns_count
                 state["tls_count"] = tls_count
-                phase_recon()
-            except Exception:
-                fail()
-
-        def phase_recon():
-            """Recon must work with zero network access: a fake transport,
-            a temp allow-list, and — critically — a target NOT on that
-            allow-list still gets refused. No real DNS/HTTPS request is ever
-            attempted here, on purpose (see CLAUDE.md's Qt-free-core /
-            egress-choke-point rules).
-            """
-            try:
-                import json as _json
-                import tempfile as _tempfile
-
-                from tests.fakes import FakeReconTransport
-
-                recon_dir = _tempfile.mkdtemp()
-                recon_config = os.path.join(recon_dir, "recon_targets.toml")
-                with open(recon_config, "w", encoding="utf-8") as handle:
-                    handle.write(
-                        '[[target]]\ndomain = "example.com"\nsubdomains = true\n'
-                        'note = "self-test"\n')
-                state["_prior_recon_targets"] = os.environ.get("PCAPVIEW_RECON_TARGETS")
-                state["_prior_recon_audit"] = os.environ.get("PCAPVIEW_RECON_AUDIT_LOG")
-                os.environ["PCAPVIEW_RECON_TARGETS"] = recon_config
-                os.environ["PCAPVIEW_RECON_AUDIT_LOG"] = os.path.join(
-                    recon_dir, "recon-audit.log")
-
-                fake_net = FakeReconTransport()
-                fake_net.queue_https("crt.sh", _json.dumps([
-                    {"name_value": "example.com", "not_before": "2024-01-01",
-                     "not_after": "2025-01-01", "issuer_name": "Self-test CA"},
-                ]).encode())
-
-                window = self.open_recon_window(net=fake_net)
-                assert window.target_combo.count() == 1, (
-                    f"expected one allow-listed target, got "
-                    f"{window.target_combo.count()}"
-                )
-                for name, box in window.provider_checks.items():
-                    box.setChecked(name == "ct")
-                window._run_clicked()
-                assert window.session is not None, "recon session did not start"
-                state["recon_window"] = window
-                QTimer.singleShot(300, phase_recon_check)
-            except Exception:
-                fail()
-
-        def phase_recon_check():
-            try:
-                from .recon_targets import TargetNotAllowed
-
-                window = state["recon_window"]
-                window._drain_session()
-                assert window.tree.topLevelItemCount() == 1, "recon result row missing"
-                root = window.tree.topLevelItem(0)
-                assert root.childCount() >= 1, "no provider results attached to the target row"
-                state["recon_results"] = root.childCount()
-
-                try:
-                    window.allowlist.authorize("not-authorized.example.org")
-                    assert False, "recon allow-list accepted an unlisted target"
-                except TargetNotAllowed:
-                    pass
-
-                window.close()
-                if state["_prior_recon_targets"] is None:
-                    os.environ.pop("PCAPVIEW_RECON_TARGETS", None)
-                else:
-                    os.environ["PCAPVIEW_RECON_TARGETS"] = state["_prior_recon_targets"]
-                if state["_prior_recon_audit"] is None:
-                    os.environ.pop("PCAPVIEW_RECON_AUDIT_LOG", None)
-                else:
-                    os.environ["PCAPVIEW_RECON_AUDIT_LOG"] = state["_prior_recon_audit"]
-
                 phase_capture_start()
             except Exception:
                 fail()
@@ -759,9 +640,7 @@ class MainWindow(QMainWindow):
 
                 print(f"SELF-TEST PASS (file: {state['file_packets']} packets, "
                       f"{state['dns_count']} DNS, {state['tls_count']} TLS "
-                      f"[{state['tls_info']}]; recon: {state['recon_results']} "
-                      f"result(s) via fake transport, unlisted target refused; "
-                      f"live capture: {captured} packets "
+                      f"[{state['tls_info']}]; live capture: {captured} packets "
                       f"streamed, filtered, stopped and saved)")
                 QApplication.exit(0)
             except Exception:
