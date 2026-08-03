@@ -173,7 +173,91 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ReconTransportError(f"refused to follow redirect to {newurl}")
 
 
-_opener = urllib.request.build_opener(_NoRedirect)
+class ReconTrustStoreError(ReconTransportError):
+    """No CA trust store is available, so no HTTPS provider can be verified."""
+
+
+def ca_bundle_path() -> str | None:
+    """The CA bundle to verify provider certificates against, or None.
+
+    certifi rather than the OpenSSL defaults, because the defaults are absent
+    in both environments this app actually runs in:
+
+      - Frozen, there is no OpenSSL install at all. PyInstaller ships the
+        _ssl extension but not the distribution's cert.pem, so every HTTPS
+        provider fails with CERTIFICATE_VERIFY_FAILED on the user's machine
+        while port-43 WHOIS — the one provider with no TLS — keeps working.
+      - From source on a python.org framework build, the compiled-in path
+        points inside the framework and only exists once the user has run
+        Install Certificates.command. On a checkout where nobody has, the
+        default context loads zero certificates.
+
+    Returns None rather than raising so the caller decides: a missing trust
+    store must fail the HTTPS request loudly, not silently downgrade
+    verification.
+
+    Every failure mode returns None, including ones that are not ImportError.
+    This runs at import of a module the plain pcap viewer pulls in
+    transitively, so a truncated or zero-byte cacert.pem — a partial pip
+    install, a bad copy during a build — must not stop the app from opening a
+    capture file. Recon degrades to a clear error at request time; packet
+    viewing, which makes no requests at all, is unaffected.
+    """
+    try:
+        import certifi
+        path = certifi.where()
+        return path if os.path.isfile(path) else None
+    except Exception:
+        return None
+
+
+def _build_ssl_context() -> ssl.SSLContext | None:
+    """A verifying SSL context, or None if there is nothing to verify against.
+
+    Certificate verification and hostname checking are never disabled. If the
+    bundle is missing, HTTPS fails — recon reads third-party data about
+    targets, and an unverified answer is worse than no answer.
+    """
+    bundle = ca_bundle_path()
+    if bundle is None:
+        return None
+    try:
+        return ssl.create_default_context(cafile=bundle)
+    except ssl.SSLError:
+        # A present but unparseable bundle. Same reasoning as ca_bundle_path:
+        # this must not take the packet viewer down at import.
+        return None
+
+
+_NO_TRUST_STORE_MESSAGE = (
+    "no CA trust store available, so provider certificates cannot be "
+    "verified — install certifi (pip install -r requirements.txt); "
+    "if this is the bundled app, the build did not include it")
+
+
+class _NoTrustStore(urllib.request.HTTPSHandler):
+    """Stands in for the HTTPS handler when there is nothing to verify against.
+
+    Refusing structurally, rather than relying on a guard in _https_get, is
+    the point: the alternative is installing a default HTTPSHandler, which
+    would quietly fall back to OpenSSL's empty store if that guard were ever
+    moved. There is no configuration of this module that sends an unverified
+    request.
+    """
+
+    def https_open(self, req):
+        raise ReconTrustStoreError(_NO_TRUST_STORE_MESSAGE)
+
+
+_ssl_context = _build_ssl_context()
+
+# The HTTPSHandler carries the context explicitly; without it urllib builds one
+# from the OpenSSL defaults, which is the empty store described above.
+_opener = urllib.request.build_opener(
+    _NoRedirect,
+    urllib.request.HTTPSHandler(context=_ssl_context)
+    if _ssl_context is not None else _NoTrustStore(),
+)
 
 
 def _sleep_for_retry(attempt: int, retry_after: str | None,
@@ -194,6 +278,7 @@ def _sleep_for_retry(attempt: int, retry_after: str | None,
 
 def _https_get(url: str, *, timeout: float,
                 cancel_event: threading.Event | None,
+                accept: str = "application/json",
                 opener=None) -> bytes:
     """GET url, enforcing the host allow-list, redirect refusal and backoff.
 
@@ -213,6 +298,14 @@ def _https_get(url: str, *, timeout: float,
         raise ReconCancelled("cancelled before request")
 
     active_opener = opener if opener is not None else _opener
+    if opener is None and _ssl_context is None:
+        # Belt and braces: _NoTrustStore would refuse this anyway. Raising
+        # here as well means the error arrives before the rate limiter and the
+        # retry loop, and says what is actually wrong — left to urllib it
+        # surfaces as CERTIFICATE_VERIFY_FAILED / "unable to get local issuer
+        # certificate", which reads like the provider's certificate is bad
+        # rather than like this build has no trust store.
+        raise ReconTrustStoreError(_NO_TRUST_STORE_MESSAGE)
     limiter = _limiter_for(host)
     limiter.acquire(cancel_event)
     try:
@@ -221,7 +314,7 @@ def _https_get(url: str, *, timeout: float,
             if cancel_event is not None and cancel_event.is_set():
                 raise ReconCancelled("cancelled before request")
             request = urllib.request.Request(
-                url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+                url, headers={"User-Agent": USER_AGENT, "Accept": accept})
             try:
                 with active_opener.open(request, timeout=timeout) as response:
                     return response.read()
@@ -254,6 +347,7 @@ def https_get_json(target: AllowedTarget, provider: str, host: str, path: str,
                     query: dict | None = None, *,
                     timeout: float = DEFAULT_TIMEOUT,
                     cancel_event: threading.Event | None = None,
+                    accept: str = "application/json",
                     opener=None):
     """GET a JSON document from a fixed provider host, for an authorized target.
 
@@ -273,7 +367,8 @@ def https_get_json(target: AllowedTarget, provider: str, host: str, path: str,
     if query:
         url += "?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
     _write_audit_line(provider, host, target)
-    body = _https_get(url, timeout=timeout, cancel_event=cancel_event, opener=opener)
+    body = _https_get(url, timeout=timeout, cancel_event=cancel_event,
+                      accept=accept, opener=opener)
     if not body:
         return None
     try:
@@ -292,11 +387,16 @@ def doh_query(target: AllowedTarget, qname: str, qtype: str, *,
     target.value — a reverse lookup queries an in-addr.arpa/ip6.arpa name, and
     an ASN lookup queries a Team Cymru name — but every query still carries
     the AllowedTarget it is being made on behalf of, for the audit trail.
+
+    The Accept header is not decoration: cloudflare-dns.com/dns-query serves
+    RFC 8484 wire-format by default and answers HTTP 400 to anything asking for
+    application/json. application/dns-json is what selects the JSON API.
     """
     result = https_get_json(
         target, "dns-over-https", "cloudflare-dns.com", "/dns-query",
         {"name": qname, "type": qtype},
-        timeout=timeout, cancel_event=cancel_event, opener=opener)
+        timeout=timeout, cancel_event=cancel_event,
+        accept="application/dns-json", opener=opener)
     return result or {}
 
 

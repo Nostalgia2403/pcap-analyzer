@@ -143,6 +143,7 @@ class FakeReconTransport:
 
     def __init__(self):
         self.calls: list[tuple[str, str]] = []   # (host, url) per HTTPS attempt
+        self.headers: list[dict] = []             # request headers per attempt
         self.whois_calls: list[str] = []          # host per WHOIS attempt
         self.resolve_calls: list[str] = []        # host per referral resolution
         self._https_queue: dict[str, list] = {}
@@ -173,6 +174,11 @@ class FakeReconTransport:
     def open(self, request, timeout=None):
         host = urllib.parse.urlsplit(request.full_url).hostname
         self.calls.append((host, request.full_url))
+        # Recorded because a wrong Accept is invisible to a fake that only
+        # matches on host: Cloudflare's DoH endpoint answers HTTP 400 to
+        # application/json, so the provider was broken against the real
+        # service while every offline test passed.
+        self.headers.append(dict(request.header_items()))
         queue = self._https_queue.get(host)
         if not queue:
             raise AssertionError(

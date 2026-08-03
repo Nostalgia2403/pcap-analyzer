@@ -1,2 +1,8 @@
 PySide6>=6.11
 scapy>=2.6
+# CA trust store for recon's HTTPS providers. Data-only (a .pem plus where()),
+# so it does not carry the lazy-import packaging hazard that keeps the rest of
+# recon on the stdlib — see CLAUDE.md. Without it there is no trust store at
+# all inside the frozen .app, nor on a python.org framework build whose
+# Install Certificates.command was never run.
+certifi>=2024.2.2

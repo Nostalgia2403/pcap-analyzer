@@ -18,7 +18,9 @@ import sys
 import tempfile
 import threading
 import time
+import ssl
 import urllib.error
+import urllib.request
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -952,6 +954,29 @@ def main():
           set(dns_result) == {"A", "AAAA"}, f"(got {set(dns_result)})")
     check("provider_dns issues exactly one request per record type, no more",
           len(dns_net.calls) == 7, f"(got {len(dns_net.calls)})")
+    # cloudflare-dns.com/dns-query serves RFC 8484 wire format by default and
+    # rejects application/json with HTTP 400 — the JSON API is selected by the
+    # Accept header alone, so DoH is broken against the real endpoint without
+    # it. A fake that matches only on host cannot see that; assert it here.
+    check("DoH asks for application/dns-json, not application/json",
+          all(h.get("Accept") == "application/dns-json" for h in dns_net.headers),
+          f"(got {[h.get('Accept') for h in dns_net.headers]})")
+    check("every recon request identifies itself with the project User-Agent",
+          all(h.get("User-agent", "").startswith("PcapView/")
+              for h in dns_net.headers),
+          f"(got {[h.get('User-agent') for h in dns_net.headers]})")
+
+    # The other two HTTPS providers keep plain JSON — rdap.org and crt.sh both
+    # answer it, and dns-json is meaningless to them.
+    accept_net = FakeReconTransport()
+    accept_net.queue_https("rdap.org", b'{"handle": "X"}')
+    accept_net.queue_https("crt.sh", b"[]")
+    recon_net.rdap_lookup(recon_domain, "domain", opener=accept_net)
+    recon_net.crt_sh_search(recon_domain, False, opener=accept_net)
+    check("RDAP and crt.sh still ask for application/json",
+          [h.get("Accept") for h in accept_net.headers]
+          == ["application/json", "application/json"],
+          f"(got {[h.get('Accept') for h in accept_net.headers]})")
 
     rdns_net = FakeReconTransport()
     rdns_net.queue_https("cloudflare-dns.com", doh_json(12, "edge.example.net."))
@@ -1113,6 +1138,34 @@ def main():
     recon_net._MIN_HOST_INTERVAL = _prior_min_interval
     recon_net._limiters.clear()
     recon_scratch.cleanup()
+
+    print("== recon TLS trust store ==")
+
+    # The frozen bundle has no OpenSSL installation behind it, and a
+    # python.org framework build has none until Install Certificates.command
+    # is run — in both cases ssl's default context loads zero CAs and every
+    # HTTPS provider fails while port-43 WHOIS keeps working. certifi is what
+    # makes the trust store independent of either. This is checkable offline:
+    # loading a bundle is not the same as using it.
+    bundle = recon_net.ca_bundle_path()
+    check("a CA bundle is available", bundle is not None and os.path.isfile(bundle),
+          f"(got {bundle!r})")
+    check("the recon SSL context loaded certificates",
+          recon_net._ssl_context is not None
+          and recon_net._ssl_context.cert_store_stats()["x509"] > 0,
+          f"(got {recon_net._ssl_context and recon_net._ssl_context.cert_store_stats()})")
+    check("the recon SSL context verifies certificates and checks hostnames",
+          recon_net._ssl_context is not None
+          and recon_net._ssl_context.verify_mode == ssl.CERT_REQUIRED
+          and recon_net._ssl_context.check_hostname is True)
+    # The opener must actually carry that context; building one and forgetting
+    # to install it is exactly the bug this section exists to catch.
+    https_handlers = [h for h in recon_net._opener.handlers
+                      if isinstance(h, urllib.request.HTTPSHandler)]
+    check("the opener installs an HTTPSHandler carrying that context",
+          len(https_handlers) == 1
+          and getattr(https_handlers[0], "_context", None) is recon_net._ssl_context,
+          f"(got {https_handlers})")
 
     print("== recon egress boundary (static check) ==")
 

@@ -44,13 +44,25 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
 
 ## Stack & running it
 
-- Python 3.12 virtualenv at `.venv/` (created with Homebrew `python3.12`).
-  Dependencies: PySide6, scapy (`requirements.txt`). **Recon added no runtime
-  dependency** — DNS-over-HTTPS, RDAP, crt.sh and WHOIS all run on stdlib
-  `urllib`/`socket`, and the allow-list parses with stdlib `tomllib`. Keep it
-  that way; a lookup library with plugin-style imports is the same packaging
-  hazard class as scapy's lazy layer loading (see below).
+- Python 3.12 virtualenv at `.venv/`, on the **python.org framework build**
+  (`/Library/Frameworks/Python.framework/Versions/3.12`), whose
+  `Install Certificates.command` has never been run here — so OpenSSL's
+  compiled-in `cert.pem` path does not exist and `ssl.create_default_context()`
+  loads **zero** CAs. Do not assume a working system trust store.
+- Dependencies: PySide6, scapy, certifi (`requirements.txt`). Recon's *logic*
+  adds no runtime dependency — DNS-over-HTTPS, RDAP, crt.sh and WHOIS all run
+  on stdlib `urllib`/`socket`, and the allow-list parses with stdlib
+  `tomllib`. Keep it that way; a lookup library with plugin-style imports is
+  the same packaging hazard class as scapy's lazy layer loading (see below).
+  **certifi is the one deliberate exception**, and it is data, not logic: a
+  `.pem` plus a `where()`, with no import machinery to go wrong. It is not
+  optional — see the trust-store note under Packaging.
 - Run the app: `.venv/bin/python main.py [samples/sample.pcap]`
+- Live recon check (**makes one real request**, so not part of any test run):
+  `.venv/bin/python main.py --recon-live-check` — queries the first
+  allow-listed target over DNS-over-HTTPS and exits 0/1. Takes no target
+  argument by design: it uses the allow-list, so it adds no way to name a
+  target, the same reason the recon window has a combo box and not a field.
 - Scripted GUI check: `.venv/bin/python main.py --self-test samples/sample.pcap`
   (exits 0 on pass).
 - Headless tests: `.venv/bin/python tests/test_smoke.py`
@@ -73,6 +85,22 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
   places: `datas` in the spec, `must_exist` in `build_app.py`, and the
   "Bundled:" list in the README. A real recon allow-list is **never** bundled —
   the example uses RFC 5737/2606 documentation space only.
+- **The CA trust store must be bundled.** A frozen app has no OpenSSL
+  installation behind it, so `ssl`'s defaults resolve to nothing and every
+  recon HTTPS provider fails `CERTIFICATE_VERIFY_FAILED` on the user's machine
+  while port-43 WHOIS — the one provider with no TLS — keeps working. That
+  split is the signature of this bug; it looks like a provider outage.
+  `recon_net.ca_bundle_path()` resolves certifi's `cacert.pem`, the spec
+  collects it, and `_https_get` refuses to run at all rather than silently
+  downgrade verification. Verify a build with
+  `PcapView.app/Contents/MacOS/PcapView --recon-live-check`, which makes one
+  real lookup against an allow-listed target and exits 0/1 — the trust store
+  is the one thing no offline test can prove.
+- **Provider `Accept` headers are load-bearing.** `cloudflare-dns.com/dns-query`
+  serves RFC 8484 wire format by default and answers HTTP 400 to
+  `application/json`; only `application/dns-json` selects the JSON API. A fake
+  that matches on host alone cannot see a wrong header, so the smoke tests
+  assert the header, and `--recon-live-check` catches what they cannot.
 - **scapy needs `collect_submodules`.** `scapy/layers/all.py` `importlib`s ~52
   layers and `scapy/data.py` imports `scapy.libs.{manuf,ethertypes,
   bluetoothids}` from inside function bodies. Static analysis sees none of it.

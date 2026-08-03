@@ -1,12 +1,41 @@
 # Known issues
 
 Findings from the recon egress audit (2026-08-02) that were reviewed and
-**deliberately deferred**. None of them lets an unauthorized target be
-contacted — that is why they are here rather than fixed. Each says what it
-would take to close, so a later pass does not have to re-derive the analysis.
+**deliberately deferred**, plus one behaviour that is deliberate and only
+looks like a bug. None of them lets an unauthorized target be contacted — that
+is why they are here rather than fixed. Each says what it would take to close,
+so a later pass does not have to re-derive the analysis.
 
-The same audit's fixes (capability-token forgery, the egress import scan, the
-WHOIS referral SSRF guard, a crash on derive-after-stop) are already in.
+Already fixed, not listed here: capability-token forgery, the egress import
+scan, the WHOIS referral SSRF guard, a crash on derive-after-stop, the missing
+CA trust store in the frozen bundle, and the DNS-over-HTTPS `Accept` header.
+
+## RDAP is refused by design; WHOIS is the working registration path
+
+`pcapview/recon_net.py` — `rdap_lookup()` reaches `rdap.org`, which answers a
+domain query with an **HTTP 302 to the registry's own RDAP server**
+(`rdap.verisign.com` for `.com`), not with the record itself. `_NoRedirect`
+refuses it, so RDAP returns a transport error and `provider_whois()` falls
+back to port-43 WHOIS, which works. Confirmed live: the audit trail shows the
+`rdap.org` attempt followed by the `whois.iana.org` query that answers.
+
+**This is a decision, not a defect to fix casually.** Following the redirect
+would mean egress to a host the allow-list never approved, which is exactly
+what `_NoRedirect` exists to prevent — and the reason it exists does not
+weaken just because the redirect happens to be a legitimate registry. The
+invariant is worth more than structured formatting when an equivalent,
+working, unstructured source is already in place.
+
+Note that `rdap_lookup`'s docstring still claims rdap.org "resolves the
+correct registry-specific RDAP server itself and returns its answer, so this
+is a single request with no client-side referral chasing." That premise is
+wrong, and the code was written against it.
+
+If structured registration data is ever wanted, the two options that keep the
+invariant are: enumerate the registry RDAP hosts into `PROVIDER_HOSTS` and
+permit a single redirect *only* to an already-listed host; or resolve the
+endpoint from the IANA RDAP bootstrap so each request still goes to one fixed,
+pre-approved provider. Relaxing `_NoRedirect` generally is not one of them.
 
 ## The derived-name branch in `_authorize_derived` is unreachable
 

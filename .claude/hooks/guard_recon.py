@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """PreToolUse hook: keep recon egress inside the module that enforces it.
 
-Two backstops against an agent sidestepping the allow-list:
+Three backstops against an agent sidestepping the allow-list:
   - Bash: block ad-hoc lookup tools (curl/dig/whois/...) so recon cannot be
     done from the shell, bypassing recon_targets.toml entirely.
+  - Bash: block `main.py --recon-live-check`, the one in-repo command that
+    makes a real request. It does not bypass the allow-list — but it is
+    documented as a user-run post-build check and never part of a test run,
+    and the shell is where that distinction has to be enforced.
   - Edit/Write: block introducing a networking import into any pcapview/ file
     other than recon_net.py, which is the single egress choke point.
 
@@ -26,6 +30,12 @@ _LOOKUP_TOOLS = {
     "telnet", "openssl",
 }
 
+# The app's own real-egress command. Allow-list-respecting and audited, so
+# this is not a bypass — it is blocked because it is a deliberate user action,
+# the same posture as the capture-permission setup: the tool must not fire real
+# requests at third-party providers on its own initiative.
+_LIVE_CHECK_FLAG = "--recon-live-check"
+
 _NETWORK_IMPORT_RE = re.compile(
     r"^\s*(?:import\s+(?:urllib|socket|ssl|http\.client|requests)"
     r"|from\s+(?:urllib|socket|ssl|http\.client|requests)[\w.]*\s+import)",
@@ -42,6 +52,19 @@ def _check_bash(command):
         tokens = shlex.split(command)
     except ValueError:
         tokens = command.split()
+
+    if _LIVE_CHECK_FLAG in tokens:
+        print(
+            f"BLOCKED: `{_LIVE_CHECK_FLAG}` makes a real request to a "
+            f"third-party provider. It respects the allow-list and writes an "
+            f"audit line, so it is not a bypass — but it is a user-run check "
+            f"(verifying a build's CA trust store), never part of a test run. "
+            f"Ask the user to run it themselves; in this session they can type "
+            f"`! .venv/bin/python main.py {_LIVE_CHECK_FLAG}`. For anything "
+            f"offline, tests/fakes.py:FakeReconTransport is the seam.",
+            file=sys.stderr,
+        )
+        return 2
 
     for index, token in enumerate(tokens):
         name = os.path.basename(token)

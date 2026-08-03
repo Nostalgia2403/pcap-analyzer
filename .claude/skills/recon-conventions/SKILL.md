@@ -95,6 +95,20 @@ a descriptive `User-Agent`, a per-host minimum interval with a concurrency cap
 of one, `Retry-After`-aware backoff on 429/503 capped at 3 attempts, and no
 retry on other 4xx (a 404 from RDAP is an answer, not a failure).
 
+**Each provider's `Accept` header is part of its contract, not boilerplate.**
+`cloudflare-dns.com/dns-query` serves RFC 8484 wire format by default and
+answers HTTP 400 to `application/json`; only `application/dns-json` selects
+the JSON API. RDAP and crt.sh take `application/json`. Pass `accept=` to
+`https_get_json` when adding a provider, and check what the service actually
+requires — this was a real bug, invisible offline for the reason in §7.
+
+**HTTPS requires a bundled CA trust store.** Neither the frozen app nor a
+python.org framework build without `Install Certificates.command` has one, so
+`ssl`'s defaults load zero CAs and every HTTPS provider fails while port-43
+WHOIS keeps working. `recon_net` builds its context from certifi
+(`ca_bundle_path()`) and refuses to send an unverified request. Never
+work around a certificate error by relaxing verification.
+
 ## 7. Tests reach zero network
 
 - `recon_net`'s HTTPS and WHOIS paths take `opener=` / `connect=` injection
@@ -102,6 +116,13 @@ retry on other 4xx (a 404 from RDAP is an answer, not a failure).
   retry, backoff and audit logic runs against canned responses.
 - `RefusingTransport` fails the test if called at all — use it to prove a
   denied target produces zero egress attempts.
+- **A fake that matches on host alone cannot see a wrong request.**
+  `FakeReconTransport` records `headers` per attempt precisely because a bad
+  `Accept` passed every offline test while failing against the real service.
+  Assert what your provider sends, not just where it sends it.
+- Nothing in the suite may make a real request. The one command that does —
+  `main.py --recon-live-check`, which verifies the TLS trust store a frozen
+  build cannot prove offline — is run by hand, never from a test.
 - Redirect points both env vars (`PCAPVIEW_RECON_TARGETS`,
   `PCAPVIEW_RECON_AUDIT_LOG`) into a temp dir so tests never touch the
   developer's real `~/.config`.

@@ -89,9 +89,17 @@ never touch a real capture device. Confirm these by hand after a build:
 ### What the bundle does and does not include
 
 - Bundled: the sample capture, the capture-setup guide, the recon
-  authorization guide, the example recon allow-list, and `tests/fakes.py`
-  (so `--self-test` runs inside the bundle). A real recon allow-list is never
-  bundled — the example contains only documentation-range addresses.
+  authorization guide, the example recon allow-list, `tests/fakes.py`
+  (so `--self-test` runs inside the bundle), and certifi's `cacert.pem`. A
+  real recon allow-list is never bundled — the example contains only
+  documentation-range addresses.
+- The CA bundle is not optional. A frozen app has no OpenSSL installation
+  behind it, so without it recon's HTTPS providers fail with
+  `CERTIFICATE_VERIFY_FAILED` on the user's machine while port-43 WHOIS keeps
+  working — which reads like a provider outage, not a packaging bug.
+  `PcapView.app/Contents/MacOS/PcapView --recon-live-check` makes one real
+  lookup against an allow-listed target and exits 0/1, which is the way to
+  confirm it after a build.
 - Not declared: `CFBundleDocumentTypes`. Without a `QFileOpenEvent` handler,
   double-clicking a `.pcap` would open an empty window and could steal the
   default handler from Wireshark. The handler comes first, then the file type.

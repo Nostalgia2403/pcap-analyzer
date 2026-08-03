@@ -11,7 +11,7 @@ import os
 import pathlib
 import re
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 PROJECT = os.path.abspath(SPECPATH)  # noqa: F821 - PyInstaller injects SPECPATH
 
@@ -80,6 +80,13 @@ datas = [
     (os.path.join(PROJECT, "docs", "recon-authorization.md"), "docs"),
     (os.path.join(PROJECT, "samples", "recon_targets.example.toml"), "samples"),
 ]
+
+# certifi's cacert.pem. Frozen, there is no OpenSSL installation to fall back
+# on, so without this every recon HTTPS provider fails verification on the
+# user's machine while port-43 WHOIS keeps working — a confusing split that
+# looks like a provider outage. collect_data_files puts it at certifi/
+# cacert.pem, which is where certifi.where() looks relative to its __file__.
+datas += collect_data_files("certifi")
 
 
 # --------------------------------------------------------------- excludes ---
