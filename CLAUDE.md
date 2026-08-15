@@ -90,10 +90,24 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
 ## Architecture rules
 
 - `pcapview/dissector.py`, `pcapview/filters.py`, `pcapview/stream.py`,
-  `pcapview/capture.py` and `pcapview/resources.py` are the Qt-free core —
-  never import PySide6 there; headless tests depend on it.
+  `pcapview/capture.py`, `pcapview/resources.py`, `pcapview/columns.py` and
+  `pcapview/prefs.py` are the Qt-free core — never import PySide6 there;
+  headless tests depend on it. (`prefs.QtPrefs`
+  imports `QSettings` inside the constructor for exactly this reason.) A
+  subprocess check in `tests/test_smoke.py` asserts the whole list stays
+  importable without PySide6.
 - The filter grammar is documented in the `wireshark-filter-syntax` skill; keep
   that skill in sync with `filters.py` changes.
+- **A column is data, not a code branch.** A column is a `ColumnSpec` in
+  `columns.py` (key, title, width, alignment, extractor); `packet_model.py`
+  holds no column indices and no header strings. Adding one is a single entry
+  plus a smoke-test assertion. `resolve_layout` is deliberately total, so a
+  layout saved by a future version degrades instead of failing to launch.
+- **User preferences** live in `pcapview/prefs.py` behind a `Prefs` protocol,
+  persisted with `QSettings` (`ui/columns`). Decoding is total: a corrupt or
+  future-version value degrades to defaults rather than preventing launch. `MainWindow(prefs=...)` takes an injected store, and `--self-test`
+  passes `MemoryPrefs()` so the scripted check neither reads nor overwrites the
+  real preferences — mirror that injection for anything else that persists.
 - **Capture threading contract**: the sniffer thread only appends to the
   `CaptureSession` deque — it never touches Qt widgets. The GUI drains that
   deque on a `QTimer` in the GUI thread (`MainWindow._drain_capture`).

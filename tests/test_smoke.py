@@ -39,7 +39,17 @@ from pcapview.dissector import (  # noqa: E402
     tls_handshake_types,
     tls_sni,
 )
+from pcapview.columns import (  # noqa: E402
+    COLUMN_SPECS,
+    DEFAULT_LAYOUT,
+    resolve_layout,
+)
 from pcapview.filters import FilterError, compile_filter  # noqa: E402
+from pcapview.prefs import (  # noqa: E402
+    MemoryPrefs,
+    decode_columns,
+    encode_columns,
+)
 from pcapview.stream import CLIENT, SERVER, reassemble_stream  # noqa: E402
 
 SAMPLE = os.path.normpath(
@@ -468,6 +478,83 @@ def main():
         probe.close()
         os.unlink(probe_path)
 
+    print("== columns ==")
+
+    # The packet list is Qt, but what a column *is* deliberately is not, so the
+    # header text and cell text are checkable without a QApplication.
+    defaults = resolve_layout(DEFAULT_LAYOUT)
+    check("default layout is the seven original columns",
+          [s.title for s in defaults]
+          == ["No.", "Time", "Source", "Destination", "Protocol", "Length", "Info"],
+          f"(got {[s.title for s in defaults]})")
+
+    # A saved layout outlives the version that wrote it: unknown keys are
+    # columns this build dropped, and must degrade rather than crash.
+    check("unknown column keys are dropped",
+          [s.key for s in resolve_layout(["no", "nonesuch", "proto"])] == ["no", "proto"])
+    check("duplicate column keys collapse",
+          [s.key for s in resolve_layout(["no", "no", "time"])] == ["no", "time"])
+    check("an empty layout falls back to the defaults",
+          [s.key for s in resolve_layout([])] == DEFAULT_LAYOUT)
+    check("an all-unknown layout falls back to the defaults",
+          [s.key for s in resolve_layout(["gone", "also-gone"])] == DEFAULT_LAYOUT)
+
+    # Extractors must return text for every record — the model hands the result
+    # straight to Qt as DisplayRole.
+    non_strings = [
+        (spec.key, rec.number)
+        for spec in COLUMN_SPECS.values()
+        for rec in records
+        if not isinstance(spec.extract(rec), str)
+    ]
+    check("every column extractor returns a string for every packet",
+          not non_strings, f"(got {non_strings[:5]})")
+
+    check("No. column renders the packet number", COLUMN_SPECS["no"].extract(first) == "1")
+    check("Protocol column renders the protocol",
+          COLUMN_SPECS["proto"].extract(first) == "DNS")
+    check("Length column renders the frame length",
+          COLUMN_SPECS["len"].extract(first) == str(first.length))
+
+    dns_over_udp = COLUMN_SPECS["dport"].extract(first)
+    check("Dst Port column reads the UDP header", dns_over_udp == "53",
+          f"(got {dns_over_udp!r})")
+    check("Src Port column reads the TCP header",
+          COLUMN_SPECS["sport"].extract(syn) == "52344",
+          f"(got {COLUMN_SPECS['sport'].extract(syn)!r})")
+    arp = next((r for r in records if r.protocol == "ARP"), None)
+    if arp is not None:
+        check("port columns are blank for a portless packet",
+              COLUMN_SPECS["sport"].extract(arp) == ""
+              and COLUMN_SPECS["dport"].extract(arp) == "")
+
+    sni_rows = [r for r in records if COLUMN_SPECS["sni"].extract(r)]
+    check("TLS SNI column finds the ClientHello server name",
+          [COLUMN_SPECS["sni"].extract(r) for r in sni_rows] == ["example.com"],
+          f"(got {[COLUMN_SPECS['sni'].extract(r) for r in sni_rows]})")
+
+    print("== preferences ==")
+
+    layout = [("no", 60), ("proto", 80), ("info", 400)]
+    check("column layout round-trips", decode_columns(encode_columns(layout)) == layout)
+
+    # A corrupt or hand-edited plist must mean "no saved layout", never a
+    # failure to launch — resolve_layout then supplies the defaults.
+    for label, blob in [("malformed json", "{not json"), ("wrong shape", '"hello"'),
+                        ("null", "null"), ("empty string", "")]:
+        check(f"decode_columns tolerates {label}", decode_columns(blob) == [])
+    check("decode_columns keeps good entries beside bad ones",
+          decode_columns('[{"key":"no","width":60},42,{"key":"proto"}]')
+          == [("no", 60), ("proto", 0)])
+    check("decode_columns rejects a non-numeric width",
+          decode_columns('[{"key":"no","width":"wide"}]') == [("no", 0)])
+
+    store = MemoryPrefs()
+    check("MemoryPrefs returns the default when unset",
+          store.get("ui/columns", "fallback") == "fallback")
+    store.set("ui/columns", "value")
+    check("MemoryPrefs returns what was set", store.get("ui/columns", "fallback") == "value")
+
     print("== egress boundary (static check) ==")
 
     # PcapView opens no network connections at all. It reads capture files and
@@ -565,7 +652,8 @@ def main():
     probe = subprocess.run(
         [sys.executable, "-c",
          "import sys;import pcapview.resources,pcapview.dissector,"
-         "pcapview.filters,pcapview.stream,pcapview.capture;"
+         "pcapview.filters,pcapview.stream,pcapview.capture,"
+         "pcapview.columns,pcapview.prefs;"
          "print('PySide6' in sys.modules)"],
         capture_output=True, text=True,
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

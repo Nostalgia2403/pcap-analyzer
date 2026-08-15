@@ -5,9 +5,8 @@ from __future__ import annotations
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QBrush, QColor
 
+from .columns import ColumnSpec, DEFAULT_LAYOUT, resolve_layout
 from .dissector import PacketRecord
-
-COLUMNS = ["No.", "Time", "Source", "Destination", "Protocol", "Length", "Info"]
 
 # Wireshark-ish light row tints; foreground forced to black so rows stay
 # readable under the macOS dark theme.
@@ -33,11 +32,12 @@ def proto_color(protocol: str) -> QColor:
 
 
 class PacketTableModel(QAbstractTableModel):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, columns: list[ColumnSpec] | None = None):
         super().__init__(parent)
         self._records: list[PacketRecord] = []
         self._visible: list[PacketRecord] = []
         self._predicate = None
+        self._columns: list[ColumnSpec] = columns or resolve_layout(DEFAULT_LAYOUT)
 
     # --- data loading / filtering -------------------------------------------
     def set_records(self, records: list[PacketRecord]):
@@ -72,6 +72,18 @@ class PacketTableModel(QAbstractTableModel):
         Copied eagerly so a concurrent append can't mutate the list mid-write.
         """
         return [r.pkt for r in list(self._records)]
+
+    # --- columns ------------------------------------------------------------
+    def set_columns(self, columns: list[ColumnSpec]):
+        """Replace the visible columns. Resets the model — the header changes
+        shape, so there is no smaller signal that covers it."""
+        self.beginResetModel()
+        self._columns = list(columns)
+        self.endResetModel()
+
+    @property
+    def columns(self) -> list[ColumnSpec]:
+        return list(self._columns)
 
     def set_filter(self, predicate):
         """predicate: callable(PacketRecord) -> bool, or None to show all."""
@@ -108,37 +120,26 @@ class PacketTableModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self._visible)
 
     def columnCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(COLUMNS)
+        return 0 if parent.isValid() else len(self._columns)
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
-            return COLUMNS[section]
+            if 0 <= section < len(self._columns):
+                return self._columns[section].title
         return None
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
             return None
         rec = self._visible[index.row()]
+        spec = self._columns[index.column()]
         if role == Qt.DisplayRole:
-            col = index.column()
-            if col == 0:
-                return rec.number
-            if col == 1:
-                return f"{rec.time:.6f}"
-            if col == 2:
-                return rec.src
-            if col == 3:
-                return rec.dst
-            if col == 4:
-                return rec.protocol
-            if col == 5:
-                return rec.length
-            if col == 6:
-                return rec.info
+            return spec.extract(rec)
         elif role == Qt.BackgroundRole:
             return QBrush(proto_color(rec.protocol))
         elif role == Qt.ForegroundRole:
             return QBrush(_FG)
-        elif role == Qt.TextAlignmentRole and index.column() in (0, 5):
+        elif role == Qt.TextAlignmentRole and spec.align_right:
             return int(Qt.AlignRight | Qt.AlignVCenter)
         return None
+

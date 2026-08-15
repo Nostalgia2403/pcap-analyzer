@@ -12,6 +12,7 @@ import sys
 from PySide6.QtWidgets import QApplication
 
 from pcapview.main_window import MainWindow
+from pcapview.prefs import MemoryPrefs
 
 
 def _launch_args(argv):
@@ -36,7 +37,16 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("PcapView")
-    window = MainWindow()
+    # QSettings derives its plist path from this, so it has to be set before
+    # any Prefs is constructed. Deliberately no organization *domain*: with one
+    # set, Qt writes to com.<domain-with-dashes>.PcapView.plist, a second file
+    # alongside the com.pcapview.PcapView.plist that macOS already keeps this
+    # app's dialog state in. Name alone puts us in that same, correct plist.
+    app.setOrganizationName("PcapView")
+
+    # The scripted check runs against a scratch store: it must not be able to
+    # fail because of a layout the user saved, nor overwrite one.
+    window = MainWindow(prefs=MemoryPrefs() if args.self_test else None)
     window.show()
 
     if args.self_test:

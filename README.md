@@ -9,6 +9,10 @@ Reads `.pcap`/`.pcapng` files and captures live from a network interface.
 
 - Classic three-pane layout: packet list (No. / Time / Source / Destination /
   Protocol / Length / Info), layered detail tree, hex + ASCII dump
+- **Customizable columns**: right-click the packet-list header (or use
+  View ▸ Columns) to show, hide and reorder columns, drag them to rearrange,
+  and drag their edges to resize. Src Port, Dst Port and TLS SNI are available
+  beyond the seven defaults. Your layout is remembered between sessions
 - Dissects Ethernet, IPv4, IPv6, TCP, UDP, DNS, and plaintext HTTP
 - TLS: reads the cleartext parts of a handshake — the server name (SNI) an
   HTTPS connection asks for lands right in the Info column, alongside the

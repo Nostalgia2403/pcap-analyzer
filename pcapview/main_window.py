@@ -37,12 +37,14 @@ from .capture import (
     have_capture_permission,
     list_interfaces,
 )
+from .columns import COLUMN_SPECS, DEFAULT_LAYOUT, resolve_layout
 from .detail_tree import DetailTree
 from .dissector import PacketRecord, dissect_packet, load_pcap
 from .filters import FilterError, compile_filter
 from .follow_stream import FollowStreamDialog
 from .hex_view import HexView
 from .packet_model import PacketTableModel
+from .prefs import KEY_COLUMNS, QtPrefs, decode_columns, encode_columns
 from .resources import resource_path
 
 DRAIN_INTERVAL_MS = 100
@@ -79,13 +81,25 @@ def open_capture_setup_doc() -> str | None:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, prefs=None):
         super().__init__()
         self.setWindowTitle("PcapView")
         self.resize(1200, 800)
         self._current_path = None
+        # Injected by --self-test so the scripted run neither reads the user's
+        # saved layout (which could make it fail) nor overwrites it.
+        self.prefs = prefs if prefs is not None else QtPrefs()
 
-        self.model = PacketTableModel(self)
+        saved_columns = decode_columns(self.prefs.get(KEY_COLUMNS, ""))
+        self._column_widths = {key: width for key, width in saved_columns if width}
+        self.model = PacketTableModel(
+            self, columns=resolve_layout(key for key, _ in saved_columns)
+        )
+        # Set while *we* are rearranging the header. moveSection re-emits
+        # sectionMoved and setColumnWidth re-emits sectionResized, so without
+        # this the reorder handler recurses and every restore looks like a
+        # user edit worth persisting.
+        self._suspend_columns = False
 
         # live capture state
         self.session: CaptureSession | None = None
@@ -165,9 +179,13 @@ class MainWindow(QMainWindow):
         self.table.setFont(font)
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
-        for col, width in enumerate((60, 100, 220, 220, 80, 70)):
-            self.table.setColumnWidth(col, width)
         header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setSectionsMovable(True)
+        header.setContextMenuPolicy(Qt.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._column_menu)
+        header.sectionMoved.connect(self._section_moved)
+        header.sectionResized.connect(self._section_resized)
+        self._apply_column_widths()
         self.table.selectionModel().selectionChanged.connect(self._selection_changed)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
@@ -204,6 +222,15 @@ class MainWindow(QMainWindow):
         file_menu.addAction(open_action)
         file_menu.addAction(self.save_action)
 
+        view_menu = self.menuBar().addMenu("&View")
+        # Mirrors the header's right-click menu, so the feature is findable
+        # without knowing to right-click. Rebuilt on show — the check marks
+        # track the current layout.
+        self.columns_menu = view_menu.addMenu("&Columns")
+        self.columns_menu.aboutToShow.connect(self._refresh_columns_menu)
+        self._refresh_columns_menu()
+
+
         if have_capture_permission():
             self.statusBar().showMessage("Open a .pcap/.pcapng file (⌘O) or start a live capture")
         else:
@@ -232,6 +259,104 @@ class MainWindow(QMainWindow):
                 "install it, or add your user to the access_bpf group so "
                 "/dev/bpf* is readable.",
             )
+
+    # --- columns ------------------------------------------------------------
+    def _apply_column_widths(self):
+        for index, spec in enumerate(self.model.columns):
+            width = self._column_widths.get(spec.key, spec.width)
+            self._suspend_columns = True
+            try:
+                self.table.setColumnWidth(index, width)
+            finally:
+                self._suspend_columns = False
+
+    def _save_columns(self):
+        layout = [(spec.key, self._column_widths.get(spec.key, spec.width))
+                  for spec in self.model.columns]
+        self.prefs.set(KEY_COLUMNS, encode_columns(layout))
+
+    def _set_columns(self, keys):
+        """Rebuild the packet list around `keys`, keeping the selected row.
+
+        set_columns resets the model, which drops the selection and would
+        blank the detail and hex panes — so the row is restored afterwards.
+        """
+        row = self.table.currentIndex().row()
+        self.model.set_columns(resolve_layout(keys))
+        self._apply_column_widths()
+        if 0 <= row < self.model.visible_count:
+            self.table.selectRow(row)
+        self._save_columns()
+
+    def _toggle_column(self, key: str, visible: bool):
+        keys = [spec.key for spec in self.model.columns]
+        if visible and key not in keys:
+            keys.append(key)
+        elif not visible and key in keys and len(keys) > 1:
+            keys.remove(key)
+        else:
+            return
+        self._set_columns(keys)
+
+    def _reset_columns(self):
+        self._column_widths.clear()
+        self._set_columns(DEFAULT_LAYOUT)
+
+    def _build_column_menu(self, menu):
+        visible = [spec.key for spec in self.model.columns]
+        for key, spec in COLUMN_SPECS.items():
+            action = menu.addAction(spec.title)
+            action.setCheckable(True)
+            action.setChecked(key in visible)
+            # Hiding the last column would leave no header left to right-click.
+            action.setEnabled(key not in visible or len(visible) > 1)
+            action.triggered.connect(
+                lambda checked, k=key: self._toggle_column(k, checked)
+            )
+        menu.addSeparator()
+        menu.addAction("Reset to Defaults").triggered.connect(self._reset_columns)
+
+    def _column_menu(self, pos):
+        menu = QMenu(self)
+        self._build_column_menu(menu)
+        menu.exec(self.table.horizontalHeader().mapToGlobal(pos))
+
+    def _refresh_columns_menu(self):
+        self.columns_menu.clear()
+        self._build_column_menu(self.columns_menu)
+
+    def _section_moved(self, *_):
+        """Fold a header drag back into the column layout.
+
+        Qt records a drag as a visual permutation over unchanged logical
+        indices. Keeping that as a second source of truth alongside the layout
+        list invites the two to disagree, so the permutation is read once,
+        undone, and re-expressed as the new column order.
+        """
+        if self._suspend_columns:
+            return
+        header = self.table.horizontalHeader()
+        specs = self.model.columns
+        order = [header.logicalIndex(visual) for visual in range(header.count())]
+        if sorted(order) != list(range(len(specs))):
+            return  # header and model briefly out of step; nothing safe to do
+        self._suspend_columns = True
+        try:
+            for target in range(header.count()):
+                current = header.visualIndex(target)
+                if current != target:
+                    header.moveSection(current, target)
+        finally:
+            self._suspend_columns = False
+        self._set_columns([specs[i].key for i in order])
+
+    def _section_resized(self, logical: int, _old: int, new: int):
+        if self._suspend_columns or new <= 0:
+            return
+        specs = self.model.columns
+        if 0 <= logical < len(specs):
+            self._column_widths[specs[logical].key] = new
+            self._save_columns()
 
     # --- live capture -------------------------------------------------------
     def _toggle_capture(self):
@@ -576,9 +701,65 @@ class MainWindow(QMainWindow):
                 state["tls_info"] = rec.info
 
                 self.clear_filter()
-                state["file_packets"] = self.model.total_count
+                self.table.selectRow(0)
                 state["dns_count"] = dns_count
                 state["tls_count"] = tls_count
+                phase_columns()
+            except Exception:
+                fail()
+
+        def phase_columns():
+            """Column show/hide/reorder against the real header and model.
+
+            The selection checks matter more than they look: set_columns resets
+            the model, and a reset that drops the selection silently blanks the
+            detail and hex panes.
+            """
+            try:
+                def titles():
+                    return [self.model.headerData(i, Qt.Horizontal, Qt.DisplayRole)
+                            for i in range(self.model.columnCount())]
+
+                original = titles()
+                assert original == ["No.", "Time", "Source", "Destination",
+                                    "Protocol", "Length", "Info"], (
+                    f"unexpected default columns: {original}"
+                )
+
+                self._toggle_column("proto", False)
+                assert "Protocol" not in titles(), f"column not hidden: {titles()}"
+                assert self.model.columnCount() == 6, self.model.columnCount()
+                assert self.detail.topLevelItemCount() > 1, (
+                    "hiding a column cleared the detail pane"
+                )
+
+                self._toggle_column("sni", True)
+                assert titles()[-1] == "TLS SNI", f"column not added: {titles()}"
+                sni_col = self.model.columnCount() - 1
+                sni_values = {
+                    self.model.data(self.model.index(row, sni_col), Qt.DisplayRole)
+                    for row in range(self.model.visible_count)
+                }
+                assert "example.com" in sni_values, "SNI column rendered no server name"
+
+                # The layout must have reached the prefs store, not just the view.
+                saved = [key for key, _ in
+                         decode_columns(self.prefs.get(KEY_COLUMNS, ""))]
+                assert saved and "proto" not in saved and saved[-1] == "sni", (
+                    f"column layout not persisted: {saved}"
+                )
+                # …and must survive a round-trip through it.
+                assert [s.key for s in resolve_layout(saved)] == saved, (
+                    f"persisted layout does not resolve back: {saved}"
+                )
+
+                self._reset_columns()
+                assert titles() == original, f"reset did not restore columns: {titles()}"
+                assert self.detail.topLevelItemCount() > 1, (
+                    "resetting columns cleared the detail pane"
+                )
+
+                state["file_packets"] = self.model.total_count
                 phase_capture_start()
             except Exception:
                 fail()
