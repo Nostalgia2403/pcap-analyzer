@@ -104,10 +104,18 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
   plus a smoke-test assertion. `resolve_layout` is deliberately total, so a
   layout saved by a future version degrades instead of failing to launch.
 - **User preferences** live in `pcapview/prefs.py` behind a `Prefs` protocol,
-  persisted with `QSettings` (`ui/columns`). Decoding is total: a corrupt or
-  future-version value degrades to defaults rather than preventing launch. `MainWindow(prefs=...)` takes an injected store, and `--self-test`
+  persisted with `QSettings` (`ui/columns`, `ui/theme`). Decoding is total: a
+  corrupt or future-version value degrades to defaults rather than preventing
+  launch. `MainWindow(prefs=...)` takes an injected store, and `--self-test`
   passes `MemoryPrefs()` so the scripted check neither reads nor overwrites the
   real preferences — mirror that injection for anything else that persists.
+- **Theme**: `theme.py` keeps the native macOS style for `system` and switches
+  to Fusion for forced `light`/`dark`, because the native style ignores an
+  application palette on several controls. Widgets that paint their own colours
+  instead of inheriting the palette (the packet list, the filter bar's validity
+  tint, the follow-stream HTML) must each be updated in
+  `MainWindow._sync_theme_dependents` or the equivalent — everything else
+  inherits and needs nothing.
 - **Capture threading contract**: the sniffer thread only appends to the
   `CaptureSession` deque — it never touches Qt widgets. The GUI drains that
   deque on a `QTimer` in the GUI thread (`MainWindow._drain_capture`).

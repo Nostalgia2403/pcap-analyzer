@@ -1,10 +1,10 @@
 """Persisted UI preferences, behind a seam thin enough to fake.
 
-PcapView stores the packet-list column layout between sessions. It is a small
-string, so QSettings (a plist under ~/Library/Preferences on macOS) is enough
-and needs no path resolution — which matters, because resources.py only
-resolves *bundled, read-only* files and has no notion of a writable directory,
-frozen or not.
+PcapView stores two things between sessions: the packet-list column layout and
+the theme choice. Both are small strings, so QSettings (a plist under
+~/Library/Preferences on macOS) is enough and needs no path resolution — which
+matters, because resources.py only resolves *bundled, read-only* files and has
+no notion of a writable directory, frozen or not.
 
 Two rules shape this module:
 
@@ -25,6 +25,15 @@ import json
 from typing import Protocol
 
 KEY_COLUMNS = "ui/columns"
+KEY_THEME = "ui/theme"
+
+# The theme names live here rather than in theme.py because they are the
+# vocabulary of the stored `ui/theme` value, and validating them has to work
+# without Qt.
+SYSTEM = "system"
+LIGHT = "light"
+DARK = "dark"
+THEMES = (SYSTEM, LIGHT, DARK)
 
 
 class Prefs(Protocol):
@@ -66,6 +75,16 @@ class QtPrefs:
 
     def set(self, key: str, value: str) -> None:
         self._settings.setValue(key, value)
+
+
+def normalize_theme(value: str) -> str:
+    """Coerce a stored theme name to one this build understands.
+
+    Anything unrecognised means "system", which is the safe answer: it hands
+    appearance back to macOS rather than locking the user into a theme they
+    cannot see well enough to change.
+    """
+    return value if value in THEMES else SYSTEM
 
 
 def encode_columns(layout: list[tuple[str, int]]) -> str:

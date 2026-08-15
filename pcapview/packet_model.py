@@ -8,8 +8,7 @@ from PySide6.QtGui import QBrush, QColor
 from .columns import ColumnSpec, DEFAULT_LAYOUT, resolve_layout
 from .dissector import PacketRecord
 
-# Wireshark-ish light row tints; foreground forced to black so rows stay
-# readable under the macOS dark theme.
+# Wireshark-ish light row tints.
 _PROTO_COLORS = {
     "HTTP": QColor("#e4ffc7"),
     "DNS": QColor("#daeeff"),
@@ -19,16 +18,15 @@ _PROTO_COLORS = {
     "ICMP": QColor("#fce0ff"),
     "ARP": QColor("#faf0d7"),
 }
-_DEFAULT_BG = QColor("#ffffff")
-_FG = QColor("#000000")
 # TLS rows carry a version suffix ("TLSv1.2"), and SSLv3 is the same family.
 _TLS_COLOR = QColor("#dcf2e8")
 
 
-def proto_color(protocol: str) -> QColor:
+def proto_color(protocol: str) -> QColor | None:
+    """Row tint for a protocol, or None to leave the palette alone."""
     if protocol.startswith(("TLS", "SSL")):
         return _TLS_COLOR
-    return _PROTO_COLORS.get(protocol, _DEFAULT_BG)
+    return _PROTO_COLORS.get(protocol)
 
 
 class PacketTableModel(QAbstractTableModel):
@@ -38,6 +36,7 @@ class PacketTableModel(QAbstractTableModel):
         self._visible: list[PacketRecord] = []
         self._predicate = None
         self._columns: list[ColumnSpec] = columns or resolve_layout(DEFAULT_LAYOUT)
+        self._dark = False
 
     # --- data loading / filtering -------------------------------------------
     def set_records(self, records: list[PacketRecord]):
@@ -72,6 +71,25 @@ class PacketTableModel(QAbstractTableModel):
         Copied eagerly so a concurrent append can't mutate the list mid-write.
         """
         return [r.pkt for r in list(self._records)]
+
+    # --- theme --------------------------------------------------------------
+    def set_dark(self, dark: bool):
+        """Switch row tints between the light and dark sets.
+
+        A single dataChanged over the whole table rather than a model reset:
+        the reset would drop the selection (blanking the detail and hex panes),
+        and Qt repaints only the viewport either way, so this stays cheap on a
+        100k-packet capture.
+        """
+        if dark == self._dark:
+            return
+        self._dark = dark
+        rows, cols = len(self._visible), len(self._columns)
+        if rows and cols:
+            self.dataChanged.emit(
+                self.index(0, 0), self.index(rows - 1, cols - 1),
+                [Qt.BackgroundRole, Qt.ForegroundRole],
+            )
 
     # --- columns ------------------------------------------------------------
     def set_columns(self, columns: list[ColumnSpec]):
@@ -136,9 +154,13 @@ class PacketTableModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return spec.extract(rec)
         elif role == Qt.BackgroundRole:
-            return QBrush(proto_color(rec.protocol))
-        elif role == Qt.ForegroundRole:
-            return QBrush(_FG)
+            # No tints under a dark palette yet — returning None hands the row
+            # back to the palette, which is readable, where the light tints
+            # would not be.
+            if self._dark:
+                return None
+            color = proto_color(rec.protocol)
+            return QBrush(color) if color is not None else None
         elif role == Qt.TextAlignmentRole and spec.align_right:
             return int(Qt.AlignRight | Qt.AlignVCenter)
         return None

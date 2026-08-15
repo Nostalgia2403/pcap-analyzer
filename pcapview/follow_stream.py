@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import html
 
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QPalette
 from PySide6.QtWidgets import QDialog, QTextEdit, QVBoxLayout
 
 from .dissector import PacketRecord
 from .stream import CLIENT, reassemble_stream
 
-_CLIENT_COLOR = "#a00000"  # like Wireshark: client red, server blue
+# Like Wireshark: client red, server blue. The payload is injected as HTML with
+# explicit colours, so unlike the rest of the app it cannot inherit the
+# palette — the dark pair has to be spelled out or the text goes near-black on
+# near-black.
+_CLIENT_COLOR = "#a00000"
 _SERVER_COLOR = "#0000a0"
+_CLIENT_COLOR_DARK = "#ff8a80"
+_SERVER_COLOR_DARK = "#82b1ff"
 
 
 def _printable(data: bytes) -> str:
@@ -40,9 +46,13 @@ class FollowStreamDialog(QDialog):
         font.setPointSize(11)
         text.setFont(font)
 
+        dark = text.palette().color(QPalette.Base).lightnessF() < 0.5
+        client_color = _CLIENT_COLOR_DARK if dark else _CLIENT_COLOR
+        server_color = _SERVER_COLOR_DARK if dark else _SERVER_COLOR
+
         parts = []
         for direction, payload in chunks:
-            color = _CLIENT_COLOR if direction == CLIENT else _SERVER_COLOR
+            color = client_color if direction == CLIENT else server_color
             escaped = html.escape(_printable(payload))
             parts.append(
                 f'<pre style="margin:0; color:{color}; '

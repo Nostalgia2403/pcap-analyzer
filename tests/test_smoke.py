@@ -46,9 +46,14 @@ from pcapview.columns import (  # noqa: E402
 )
 from pcapview.filters import FilterError, compile_filter  # noqa: E402
 from pcapview.prefs import (  # noqa: E402
+    DARK,
+    LIGHT,
+    SYSTEM,
+    THEMES,
     MemoryPrefs,
     decode_columns,
     encode_columns,
+    normalize_theme,
 )
 from pcapview.stream import CLIENT, SERVER, reassemble_stream  # noqa: E402
 
@@ -548,6 +553,15 @@ def main():
           == [("no", 60), ("proto", 0)])
     check("decode_columns rejects a non-numeric width",
           decode_columns('[{"key":"no","width":"wide"}]') == [("no", 0)])
+
+    check("known theme names survive normalization",
+          [normalize_theme(t) for t in THEMES] == list(THEMES))
+    # An unreadable stored value must hand appearance back to macOS, never
+    # strand the user in a theme they cannot see well enough to change.
+    for bad in ["", "solarized", "DARK", "1", None]:
+        check(f"unknown theme {bad!r} falls back to system",
+              normalize_theme(bad) == SYSTEM)
+    check("theme names are distinct", len({SYSTEM, LIGHT, DARK}) == 3)
 
     store = MemoryPrefs()
     check("MemoryPrefs returns the default when unset",

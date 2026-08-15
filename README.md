@@ -13,6 +13,9 @@ Reads `.pcap`/`.pcapng` files and captures live from a network interface.
   View ▸ Columns) to show, hide and reorder columns, drag them to rearrange,
   and drag their edges to resize. Src Port, Dst Port and TLS SNI are available
   beyond the seven defaults. Your layout is remembered between sessions
+- **Light / dark / system appearance** (View ▸ Appearance), applied across all
+  three panes, the follow-stream dialog and the filter bar, and remembered
+  between sessions. "System" follows the macOS appearance, live
 - Dissects Ethernet, IPv4, IPv6, TCP, UDP, DNS, and plaintext HTTP
 - TLS: reads the cleartext parts of a handshake — the server name (SNI) an
   HTTPS connection asks for lands right in the Info column, alongside the

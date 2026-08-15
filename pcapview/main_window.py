@@ -6,8 +6,14 @@ import os
 import tempfile
 import traceback
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QDesktopServices,
+    QFont,
+    QKeySequence,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -44,8 +50,16 @@ from .filters import FilterError, compile_filter
 from .follow_stream import FollowStreamDialog
 from .hex_view import HexView
 from .packet_model import PacketTableModel
-from .prefs import KEY_COLUMNS, QtPrefs, decode_columns, encode_columns
+from .prefs import (
+    KEY_COLUMNS,
+    KEY_THEME,
+    QtPrefs,
+    decode_columns,
+    encode_columns,
+    normalize_theme,
+)
 from .resources import resource_path
+from .theme import SYSTEM, THEME_LABELS, THEMES, apply_theme, is_dark
 
 DRAIN_INTERVAL_MS = 100
 
@@ -89,6 +103,8 @@ class MainWindow(QMainWindow):
         # Injected by --self-test so the scripted run neither reads the user's
         # saved layout (which could make it fail) nor overwrites it.
         self.prefs = prefs if prefs is not None else QtPrefs()
+
+        self._theme = normalize_theme(self.prefs.get(KEY_THEME, ""))
 
         saved_columns = decode_columns(self.prefs.get(KEY_COLUMNS, ""))
         self._column_widths = {key: width for key, width in saved_columns if width}
@@ -230,6 +246,23 @@ class MainWindow(QMainWindow):
         self.columns_menu.aboutToShow.connect(self._refresh_columns_menu)
         self._refresh_columns_menu()
 
+        view_menu.addSeparator()
+        appearance_menu = view_menu.addMenu("&Appearance")
+        self._theme_group = QActionGroup(self)
+        self._theme_group.setExclusive(True)
+        self._theme_actions = {}
+        for name in THEMES:
+            action = QAction(THEME_LABELS[name], self)
+            action.setCheckable(True)
+            action.setChecked(name == self._theme)
+            action.triggered.connect(lambda _checked, t=name: self.set_theme(t))
+            self._theme_group.addAction(action)
+            appearance_menu.addAction(action)
+            self._theme_actions[name] = action
+
+        # Applied last: the filter bar's stylesheet and the row tints both read
+        # the resolved theme, so every widget has to exist first.
+        self._apply_theme()
 
         if have_capture_permission():
             self.statusBar().showMessage("Open a .pcap/.pcapng file (⌘O) or start a live capture")
@@ -259,6 +292,47 @@ class MainWindow(QMainWindow):
                 "install it, or add your user to the access_bpf group so "
                 "/dev/bpf* is readable.",
             )
+
+    # --- theme --------------------------------------------------------------
+    def set_theme(self, theme: str):
+        self._theme = normalize_theme(theme)
+        action = self._theme_actions.get(self._theme)
+        if action is not None:
+            action.setChecked(True)
+        self._apply_theme()
+        self.prefs.set(KEY_THEME, self._theme)
+
+    def _apply_theme(self):
+        app = QApplication.instance()
+        if app is None:
+            return
+        apply_theme(app, self._theme)
+        self._sync_theme_dependents()
+
+    def _sync_theme_dependents(self):
+        """Push the resolved light/dark decision into everything that paints
+        its own colours rather than inheriting the palette."""
+        app = QApplication.instance()
+        if app is None:
+            return
+        self._dark = is_dark(app, self._theme)
+        self.model.set_dark(self._dark)
+        self._validate_filter(self.filter_edit.text())
+
+    def changeEvent(self, event):
+        """Follow the OS appearance while the app is open.
+
+        Only matters on the System theme, where is_dark() is inferred from the
+        palette: macOS can flip appearance under a running app, and without
+        this the row tints would stay on the old side until a restart.
+        """
+        super().changeEvent(event)
+        # Qt can deliver this while QMainWindow is still constructing, before
+        # the attributes below exist.
+        if event.type() != QEvent.PaletteChange:
+            return
+        if getattr(self, "_theme", None) == SYSTEM:
+            self._sync_theme_dependents()
 
     # --- columns ------------------------------------------------------------
     def _apply_column_widths(self):
@@ -550,15 +624,18 @@ class MainWindow(QMainWindow):
         if not text.strip():
             self.filter_edit.setStyleSheet("")
             return
+        # Pale wash on light, deep wash on dark — the pairing has to flip, or
+        # one of the two is unreadable. The text colour comes from the theme
+        # rather than being pinned to black.
+        if getattr(self, "_dark", False):
+            good, bad, ink = "#1f3a24", "#432026", "#e6e6e6"
+        else:
+            good, bad, ink = "#d8f5d0", "#f5d0d0", "#1a1a1a"
         try:
             compile_filter(text)
-            self.filter_edit.setStyleSheet(
-                "background-color: #d8f5d0; color: black;"
-            )
+            self.filter_edit.setStyleSheet(f"background-color: {good}; color: {ink};")
         except FilterError:
-            self.filter_edit.setStyleSheet(
-                "background-color: #f5d0d0; color: black;"
-            )
+            self.filter_edit.setStyleSheet(f"background-color: {bad}; color: {ink};")
 
     def apply_filter(self):
         text = self.filter_edit.text()
@@ -758,6 +835,55 @@ class MainWindow(QMainWindow):
                 assert self.detail.topLevelItemCount() > 1, (
                     "resetting columns cleared the detail pane"
                 )
+
+                phase_theme()
+            except Exception:
+                fail()
+
+        def phase_theme():
+            """Appearance switching, checked where it actually broke before:
+            the packet list, which paints its own colours instead of
+            inheriting the palette."""
+            try:
+                from .prefs import DARK, LIGHT, SYSTEM
+
+                def row_colors():
+                    index = self.model.index(0, 0)
+                    return (self.model.data(index, Qt.BackgroundRole),
+                            self.model.data(index, Qt.ForegroundRole))
+
+                self.set_theme(LIGHT)
+                assert not self._dark, "light theme resolved as dark"
+                light_bg, _ = row_colors()
+                assert light_bg is not None, "light theme lost the protocol tint"
+                assert self.prefs.get(KEY_THEME, "") == LIGHT, "theme not persisted"
+
+                self.set_theme(DARK)
+                assert self._dark, "dark theme resolved as light"
+                dark_bg, dark_fg = row_colors()
+                # The light tints are unreadable on a dark palette, so the row
+                # is handed back to the palette entirely. The old code pinned
+                # black text here regardless, which is what broke dark mode.
+                assert dark_bg is None, f"light tint survived into dark: {dark_bg}"
+                assert dark_fg is None, f"dark theme forces a foreground: {dark_fg}"
+                assert self._theme_actions[DARK].isChecked(), "menu did not follow"
+                assert not self._theme_actions[LIGHT].isChecked(), "menu not exclusive"
+
+                # Panes must survive the switch — set_dark uses dataChanged
+                # rather than a model reset precisely so selection is kept.
+                assert self.detail.topLevelItemCount() > 1, (
+                    "switching theme cleared the detail pane"
+                )
+                assert self.hexview.toPlainText(), "switching theme cleared the hex view"
+
+                # A stream dialog opened under a dark palette must not paint
+                # its HTML in the light colours.
+                rec = next(r for r in self.model.all_records if TCP in r.pkt)
+                dialog = self.open_follow_stream(rec)
+                dialog.close()
+
+                self.set_theme(SYSTEM)
+                assert self.prefs.get(KEY_THEME, "") == SYSTEM, "system theme not persisted"
 
                 state["file_packets"] = self.model.total_count
                 phase_capture_start()
