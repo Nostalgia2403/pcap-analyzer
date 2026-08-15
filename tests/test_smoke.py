@@ -31,6 +31,7 @@ from pcapview.capture import (  # noqa: E402
     wrap_socket_error,
 )
 from pcapview.dissector import (  # noqa: E402
+    PacketRecord,
     build_layer_tree,
     dissect_packet,
     is_http,
@@ -38,6 +39,13 @@ from pcapview.dissector import (  # noqa: E402
     load_pcap,
     tls_handshake_types,
     tls_sni,
+)
+from pcapview.colorrules import (  # noqa: E402
+    NO_RULE,
+    RULES,
+    colors_for,
+    is_bad,
+    rule_index_for,
 )
 from pcapview.columns import (  # noqa: E402
     COLUMN_SPECS,
@@ -538,6 +546,65 @@ def main():
           [COLUMN_SPECS["sni"].extract(r) for r in sni_rows] == ["example.com"],
           f"(got {[COLUMN_SPECS['sni'].extract(r) for r in sni_rows]})")
 
+    print("== coloring rules ==")
+
+    def rule_name(rec):
+        index = rule_index_for(rec)
+        return RULES[index].name if index != NO_RULE else None
+
+    check("DNS packets take the DNS rule", rule_name(first) == "DNS",
+          f"(got {rule_name(first)})")
+    check("HTTP packets take the HTTP rule", rule_name(http_reqs[0]) == "HTTP",
+          f"(got {rule_name(http_reqs[0])})")
+    check("plain TCP takes the TCP rule", rule_name(syn) == "TCP",
+          f"(got {rule_name(syn)})")
+    tls_rec = next(r for r in records if r.protocol.startswith("TLSv1"))
+    check("versioned TLS takes the TLS rule", rule_name(tls_rec) == "TLS",
+          f"(got {rule_name(tls_rec)})")
+
+    # Order is the whole point of a first-match-wins table: HTTP and DNS ride
+    # on TCP and UDP, so a later TCP rule must not shadow them.
+    names = [rule.name for rule in RULES]
+    check("bad-packet rule is evaluated first", names[0] == "Bad packet",
+          f"(got {names[0]})")
+    for specific, general in [("HTTP", "TCP"), ("DNS", "UDP"), ("TLS", "TCP")]:
+        check(f"{specific} is tested before {general}",
+              names.index(specific) < names.index(general))
+
+    # The bad-packet predicate is a heuristic over the Info string, since
+    # PacketRecord carries no malformed flag. Pin down both directions.
+    def fake(info, protocol="TCP"):
+        return PacketRecord(number=1, time=0.0, src="", dst="", protocol=protocol,
+                            length=0, info=info, raw=b"", pkt=None)
+
+    check("a reset is a bad packet", is_bad(fake("52344 → 80 [RST, ACK] Seq=1")))
+    check("a bare RST is a bad packet", is_bad(fake("52344 → 80 [RST] Seq=1")))
+    check("a dissection failure is a bad packet",
+          is_bad(fake("[dissection failed]", protocol="?")))
+    check("a normal SYN is not a bad packet", not is_bad(fake("52344 → 80 [SYN] Seq=0")))
+    check("an ACK is not a bad packet", not is_bad(fake("80 → 52344 [ACK] Seq=1")))
+    # The flag scan is scoped to the first bracketed group precisely so payload
+    # text elsewhere in the line cannot read as a flag.
+    check("RST outside the flag list is not a bad packet",
+          not is_bad(fake("53 → 52344 [ACK] Standard query response RST.example.com")))
+    check("a reset outranks its protocol rule",
+          RULES[rule_index_for(fake("52344 → 80 [RST, ACK]"))].name == "Bad packet")
+
+    check("no sample packet is flagged bad",
+          not [r.number for r in records if is_bad(r)],
+          f"(got {[r.number for r in records if is_bad(r)]})")
+
+    # Every rule must define both themes, or a row goes unreadable on one.
+    incomplete = [rule.name for rule in RULES
+                  if not (len(rule.light) == len(rule.dark) == 2)
+                  or not all(c.startswith("#") and len(c) == 7
+                             for c in rule.light + rule.dark)]
+    check("every rule defines a light and a dark colour pair", not incomplete,
+          f"(got {incomplete})")
+    check("colors_for returns None for an unmatched row", colors_for(NO_RULE, False) is None)
+    check("colors_for differs between themes",
+          all(colors_for(i, False) != colors_for(i, True) for i in range(len(RULES))))
+
     print("== preferences ==")
 
     layout = [("no", 60), ("proto", 80), ("info", 400)]
@@ -667,7 +734,7 @@ def main():
         [sys.executable, "-c",
          "import sys;import pcapview.resources,pcapview.dissector,"
          "pcapview.filters,pcapview.stream,pcapview.capture,"
-         "pcapview.columns,pcapview.prefs;"
+         "pcapview.columns,pcapview.colorrules,pcapview.prefs;"
          "print('PySide6' in sys.modules)"],
         capture_output=True, text=True,
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

@@ -21,10 +21,17 @@ Work through every step; the change is not done until step 6 passes.
   usually needs no change; only special-case it if the generic field repr is
   unreadable.
 
-## 2. Row color (`pcapview/packet_model.py`)
+## 2. Row color (`pcapview/colorrules.py`)
 
-Add a light tint for the new protocol name to `_PROTO_COLORS` (keep foreground
-black for dark-mode readability).
+Append a `ColorRule` to `RULES`. It needs **both** a light and a dark
+`(background, foreground)` pair — never a background alone, or the row goes
+unreadable in one theme. `packet_model.py` builds the brushes; nothing there
+needs editing.
+
+`RULES` is ordered and first match wins, so position matters: put the new rule
+above any protocol it rides on (HTTP sits above TCP for exactly this reason),
+and below `Bad packet`. Add a `rule_index_for` assertion to the "coloring
+rules" section of `tests/test_smoke.py`.
 
 ## 3. Filters (`pcapview/filters.py`)
 

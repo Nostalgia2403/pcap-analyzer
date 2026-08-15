@@ -13,6 +13,10 @@ Reads `.pcap`/`.pcapng` files and captures live from a network interface.
   View ▸ Columns) to show, hide and reorder columns, drag them to rearrange,
   and drag their edges to resize. Src Port, Dst Port and TLS SNI are available
   beyond the seven defaults. Your layout is remembered between sessions
+- **Rows coloured by protocol**, Wireshark-style — HTTP green, DNS blue, TLS
+  teal, TCP lavender, UDP cyan, ARP yellow, and resets or undissectable packets
+  red. The rules are an ordered, first-match-wins table in
+  `pcapview/colorrules.py`
 - **Light / dark / system appearance** (View ▸ Appearance), applied across all
   three panes, the follow-stream dialog and the filter bar, and remembered
   between sessions. "System" follows the macOS appearance, live

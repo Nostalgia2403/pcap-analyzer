@@ -854,20 +854,29 @@ class MainWindow(QMainWindow):
 
                 self.set_theme(LIGHT)
                 assert not self._dark, "light theme resolved as dark"
-                light_bg, _ = row_colors()
+                light_bg, light_fg = row_colors()
                 assert light_bg is not None, "light theme lost the protocol tint"
                 assert self.prefs.get(KEY_THEME, "") == LIGHT, "theme not persisted"
 
                 self.set_theme(DARK)
                 assert self._dark, "dark theme resolved as light"
                 dark_bg, dark_fg = row_colors()
-                # The light tints are unreadable on a dark palette, so the row
-                # is handed back to the palette entirely. The old code pinned
-                # black text here regardless, which is what broke dark mode.
-                assert dark_bg is None, f"light tint survived into dark: {dark_bg}"
-                assert dark_fg is None, f"dark theme forces a foreground: {dark_fg}"
+                assert dark_bg != light_bg, "row background did not change with the theme"
+                assert dark_fg != light_fg, "row foreground did not change with the theme"
                 assert self._theme_actions[DARK].isChecked(), "menu did not follow"
                 assert not self._theme_actions[LIGHT].isChecked(), "menu not exclusive"
+
+                # Foreground and background are set together or not at all. The
+                # old code pinned black text regardless of background, which is
+                # exactly what made the list unreadable on a dark palette.
+                unpaired = [
+                    row for row in range(self.model.visible_count)
+                    if (self.model.data(self.model.index(row, 0), Qt.BackgroundRole)
+                        is None)
+                    != (self.model.data(self.model.index(row, 0), Qt.ForegroundRole)
+                        is None)
+                ]
+                assert not unpaired, f"rows with unpaired fg/bg: {unpaired[:5]}"
 
                 # Panes must survive the switch — set_dark uses dataChanged
                 # rather than a model reset precisely so selection is kept.

@@ -90,19 +90,28 @@ Wireshark-style pcap viewer for macOS: PySide6 GUI over scapy dissection.
 ## Architecture rules
 
 - `pcapview/dissector.py`, `pcapview/filters.py`, `pcapview/stream.py`,
-  `pcapview/capture.py`, `pcapview/resources.py`, `pcapview/columns.py` and
-  `pcapview/prefs.py` are the Qt-free core — never import PySide6 there;
-  headless tests depend on it. (`prefs.QtPrefs`
+  `pcapview/capture.py`, `pcapview/resources.py`, `pcapview/columns.py`,
+  `pcapview/colorrules.py` and `pcapview/prefs.py` are the Qt-free core —
+  never import PySide6 there; headless tests depend on it. (`prefs.QtPrefs`
   imports `QSettings` inside the constructor for exactly this reason.) A
   subprocess check in `tests/test_smoke.py` asserts the whole list stays
   importable without PySide6.
 - The filter grammar is documented in the `wireshark-filter-syntax` skill; keep
   that skill in sync with `filters.py` changes.
-- **A column is data, not a code branch.** A column is a `ColumnSpec` in
-  `columns.py` (key, title, width, alignment, extractor); `packet_model.py`
-  holds no column indices and no header strings. Adding one is a single entry
-  plus a smoke-test assertion. `resolve_layout` is deliberately total, so a
-  layout saved by a future version degrades instead of failing to launch.
+- **UI presentation is data, not code branches.** A column is a `ColumnSpec` in
+  `columns.py` (key, title, width, alignment, extractor); a row colour is an
+  ordered, first-match-wins `ColorRule` in `colorrules.py` carrying **both** a
+  light and a dark `(bg, fg)` pair. `packet_model.py` holds no column indices
+  and no protocol names. Adding either is one entry plus a smoke-test
+  assertion — see the `add-protocol-dissector` skill.
+  - Foreground and background are set together or not at all. An unmatched row
+    returns `None` for both and inherits the palette, which is what keeps it
+    readable in either theme; pinning a foreground alone is what broke dark
+    mode before.
+  - `colorrules.is_bad()` is a **heuristic** over the Info string, because
+    `PacketRecord` has no malformed flag and no TCP flags field. It catches
+    dissection failures and resets, not retransmits or bad checksums. Fixing
+    it properly means changing the dissector, so it is not a casual edit.
 - **User preferences** live in `pcapview/prefs.py` behind a `Prefs` protocol,
   persisted with `QSettings` (`ui/columns`, `ui/theme`). Decoding is total: a
   corrupt or future-version value degrades to defaults rather than preventing

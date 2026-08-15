@@ -5,28 +5,18 @@ from __future__ import annotations
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QBrush, QColor
 
+from .colorrules import RULES, colors_for, rule_index_for
 from .columns import ColumnSpec, DEFAULT_LAYOUT, resolve_layout
 from .dissector import PacketRecord
 
-# Wireshark-ish light row tints.
-_PROTO_COLORS = {
-    "HTTP": QColor("#e4ffc7"),
-    "DNS": QColor("#daeeff"),
-    "TCP": QColor("#e7e6ff"),
-    "UDP": QColor("#d9f4ff"),
-    "IPv6": QColor("#fff3d6"),
-    "ICMP": QColor("#fce0ff"),
-    "ARP": QColor("#faf0d7"),
+# Every rule's brushes, both themes, built once. Painting is the hot path — a
+# scroll asks for these thousands of times a second — and QColor/QBrush
+# construction there would be pure waste.
+_BRUSHES = {
+    (index, dark): tuple(QBrush(QColor(c)) for c in colors_for(index, dark))
+    for index in range(len(RULES))
+    for dark in (False, True)
 }
-# TLS rows carry a version suffix ("TLSv1.2"), and SSLv3 is the same family.
-_TLS_COLOR = QColor("#dcf2e8")
-
-
-def proto_color(protocol: str) -> QColor | None:
-    """Row tint for a protocol, or None to leave the palette alone."""
-    if protocol.startswith(("TLS", "SSL")):
-        return _TLS_COLOR
-    return _PROTO_COLORS.get(protocol)
 
 
 class PacketTableModel(QAbstractTableModel):
@@ -37,11 +27,20 @@ class PacketTableModel(QAbstractTableModel):
         self._predicate = None
         self._columns: list[ColumnSpec] = columns or resolve_layout(DEFAULT_LAYOUT)
         self._dark = False
+        # packet number -> rule index, filled lazily as rows are painted. The
+        # cached value is the *rule*, not a colour, so switching theme reuses
+        # the whole cache instead of re-evaluating every rule.
+        self._rule_cache: dict[int, int] = {}
 
     # --- data loading / filtering -------------------------------------------
     def set_records(self, records: list[PacketRecord]):
         self.beginResetModel()
         self._records = records
+        # Packet numbers restart at 1 for a new file or capture, so entries
+        # from the previous one would collide. (set_filter deliberately does
+        # not clear: filtering changes which records are shown, never what
+        # colour a record is.)
+        self._rule_cache.clear()
         self._apply()
         self.endResetModel()
 
@@ -154,14 +153,21 @@ class PacketTableModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return spec.extract(rec)
         elif role == Qt.BackgroundRole:
-            # No tints under a dark palette yet — returning None hands the row
-            # back to the palette, which is readable, where the light tints
-            # would not be.
-            if self._dark:
-                return None
-            color = proto_color(rec.protocol)
-            return QBrush(color) if color is not None else None
+            brushes = _BRUSHES.get((self._rule_index(rec), self._dark))
+            return brushes[0] if brushes else None
+        elif role == Qt.ForegroundRole:
+            # Paired with the background above, never set alone — an unmatched
+            # row returns None here so the palette keeps it readable in both
+            # themes. Forcing a colour unconditionally is what broke dark mode.
+            brushes = _BRUSHES.get((self._rule_index(rec), self._dark))
+            return brushes[1] if brushes else None
         elif role == Qt.TextAlignmentRole and spec.align_right:
             return int(Qt.AlignRight | Qt.AlignVCenter)
         return None
 
+    def _rule_index(self, rec: PacketRecord) -> int:
+        index = self._rule_cache.get(rec.number)
+        if index is None:
+            index = rule_index_for(rec)
+            self._rule_cache[rec.number] = index
+        return index
